@@ -1,0 +1,184 @@
+# factorio_alloc_windows
+
+A standalone, zero-dependency Windows x64 memory allocator engineered specifically to maximize **Factorio UPS** on large megabases and overhaul mods (Space Exploration, Space Age, Krastorio 2, Pyanodons).
+
+In large Factorio saves, steady-state simulation ticks spend very little time inside `malloc`/`free`—they are overwhelmingly **L3/DRAM latency bound** (often ~0.3–0.4 IPC during pointer-chasing across gigabytes of entities, fluid boxes, belts, and electric networks). `factorio_alloc_windows` is the native Windows x64 port of Linux `factorio_alloc`, eliminating TLB pressure with **true `1 GiB` Huge Pages**, isolating hot entity types from passive map objects and load-time churn, and eliminating cache-set aliasing—delivered as a drop-in `version.dll` proxy that requires no injector or third-party hooking library.
+
+> **Disclaimer:** Everything in this repository has been "vibe coded" using **Google's Gemini Carbon and Gemini Neon**. Treat this as an experimental prototype and proof of concept rather than battle-tested production software. I put this together because AI has recently made huge advancements in math and reasoning—not just in headline releases from Anthropic and other AI companies, but also in what I've seen commercially available models pull off at my university. This might be the fastest allocator for Factorio yet, or there might still be plenty of room to push it even further—nobody really knows, but it turns out modern AI is pretty great at this kind of low-level systems optimization.
+
+## Benchmark Results
+
+All benchmarks below were run in a single matched session (with 45-second thermal cooldowns between runs) comparing three configurations on Windows 11:
+- **Stock Windows Heap** (standard `HeapAlloc` without `version.dll`)
+- **`factorio_alloc_windows` — Standard Pages (`4 KiB`, `FA_POOL_GB=-1`)**
+- **`factorio_alloc_windows` — Huge Pages (`1 GiB` Huge Pages, default `FA_POOL_GB=0`, `FA_LAZY=1`)**
+
+---
+
+### Machine 1: AMD Ryzen 7 5800H (Laptop, Zen 3, 16 MiB L3, 38 GiB RAM, Windows 11 Build 26100, HVCI/VBS Enabled)
+
+#### Factorio 1.1.110 — Space Exploration Megabase (`fse.zip`)
+
+**Short Run (`3 × 1000` ticks, checksum `1055561346`):**
+
+| Allocator | Run 1 / 2 / 3 (ms) | Mean / Tick | Mean UPS | Min Tick Avg | vs. Stock Windows |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Stock Windows Heap** | `11.49 / 11.18 / 11.22` | 11.298 ms | 88.51 UPS | 9.96 ms | baseline |
+| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | `9.91 / 10.03 / 9.91` | 9.948 ms | 100.52 UPS | 8.72 ms | **+13.6% UPS** |
+| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **`8.98 / 8.98 / 8.87`** | **8.943 ms** | **111.82 UPS** | **7.65 ms** | **+26.3% UPS** |
+
+**Long Run (`2 × 10000` ticks, checksum `1638763765`):**
+
+| Allocator | Run 1 / 2 (ms) | Mean / Tick | Mean UPS | Min Tick Avg | vs. Stock Windows |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Stock Windows Heap** | `13.83 / 14.02` | 13.921 ms | 71.83 UPS | 10.65 ms | baseline |
+| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | `12.51 / 12.07` | 12.292 ms | 81.35 UPS | 9.43 ms | +13.3% UPS |
+| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **`9.22 / 9.18`** | **9.200 ms** | **108.70 UPS** | **7.89 ms** | **+51.3% UPS** |
+
+*(Peak-live memory on `fse.zip` was `4,696 MiB` backed by `5.00 GiB` of true `1 GiB` Huge Pages and `11.3 MiB` of `2 MiB`-large-page metadata across `3,190` dedicated arenas, with `0.0 MiB` leaked on exit.)*
+
+#### Factorio 2.0.73 — Space Age 2M ESPM Megabase (`dmb_main_research_prod.zip`)
+
+Run with `--benchmark-verbose all`, reporting steady-state ticks omitting the first 60 warmup ticks (matching `abucnasty/factorio-benchmarks`):
+
+**Short Run (`3 × 1060` ticks, steady-state `60..1059`, checksum `2782012725`):**
+
+| Allocator | Steady Mean (Spread) | Effective UPS | Entity Update | Space Platforms | Control Behavior | Elec/Heat/Fluid/Circuit | Transport Lines | vs. Stock Windows |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stock Windows Heap** | 25.335 ms (`647 µs`) | 39.47 UPS | 14,137 µs | 2,651 µs | **2,450 µs** | 1,891 µs | 1,311 µs | baseline |
+| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | 23.133 ms (`248 µs`) | 43.23 UPS | 12,634 µs | 2,633 µs | 2,497 µs | 1,752 µs | **1,255 µs** | +9.5% UPS |
+| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **21.688 ms (`170 µs`)** | **46.11 UPS** | **11,639 µs** | **2,548 µs** | 2,540 µs | **1,575 µs** | 1,267 µs | **+16.8% UPS** |
+
+**Long Run (`2 × 10000` ticks, steady-state `60..9999`, checksum `1927952883`):**
+
+| Allocator | Steady Mean (Spread) | Effective UPS | Entity Update | Space Platforms | Control Behavior | Elec/Heat/Fluid/Circuit | Transport Lines | vs. Stock Windows |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stock Windows Heap** | 29.863 ms (`110 µs`) | 33.49 UPS | 18,116 µs | 2,844 µs | **2,595 µs** | 1,933 µs | 1,451 µs | baseline |
+| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | 27.563 ms (`106 µs`) | 36.28 UPS | 16,406 µs | 2,805 µs | 2,619 µs | 1,821 µs | **1,395 µs** | +8.3% UPS |
+| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **25.905 ms (`13 µs`)** | **38.60 UPS** | **15,189 µs** | **2,727 µs** | 2,666 µs | **1,644 µs** | 1,407 µs | **+15.3% UPS** |
+
+*(High-water usage on `dmb_main_research_prod.zip` over `2 × 10000` ticks was `7,425 MiB` vs. `7,412 MiB` peak-live across `3,142` dedicated arenas—fitting 100% inside `8.00 GiB` of true `1 GiB` Huge Pages with `9.8 MiB` of `2 MiB`-large-page metadata, `0.0 MiB` leaked on exit, and a `13 µs` spread between the two 10,000-tick runs.)*
+
+## How It Works
+
+1. **Unified 24 GiB Virtual Window + Lazy `1 GiB` Huge Page Slicing (`VirtualAlloc2`):**
+   Reserves a `1 GiB`-aligned `24 GiB` contiguous placeholder window (`MEM_RESERVE_PLACEHOLDER`), then lazily materializes `1 GiB` slices on demand (`FA_LAZY=1`) using `VirtualAlloc2` with `MemExtendedParameterAttributeFlags = MEM_EXTENDED_PARAMETER_NONPAGED_HUGE` (`0x10`) for true `1 GiB` PDPE huge pages. If physical RAM is fragmented or the `FA_POOL_GB` budget is reached, slices step down cleanly to `2 MiB` large pages (`1 GiB` / `256 MiB` `MEM_LARGE_PAGES` placeholder slices) and lazy `2 MiB` demand-committed `4 KiB` overflow—eliminating upfront `DllMain` compaction stalls while keeping working sets inside `1 GiB` TLB entries. Hot allocator metadata (`page_metas`, `pc_table`, and a `16 MiB` `meta_lp_pool` prefix) is also backed by `2 MiB` large pages. Automatically falls back to `VirtualAlloc(MEM_LARGE_PAGES)` or pure `4 KiB` demand-commit when `SeLockMemoryPrivilege` is unavailable.
+2. **Loader-Lock-Safe Privilege Enablement:**
+   Enables `SeLockMemoryPrivilege` via `ntdll!RtlAdjustPrivilege(4, ...)` instead of `advapi32!LookupPrivilegeValueA`, avoiding RPC calls to `lsass.exe` inside `DllMain` and removing any `advapi32.lib` link dependency.
+3. **Portable `.pdata` `UNWIND_INFO` Call-Site Unwrapper:**
+   Windows Factorio statically links the MSVC CRT (`/MT`), funneling allocations through `operator new` → `malloc` → `_malloc_base` → `HeapAlloc`. `factorio_alloc_windows` decodes each wrapper's stack frame delta once via `RtlLookupFunctionEntry` (including PGO chained `RUNTIME_FUNCTION`s), verifies return-site epilogue patterns, and bounds-checks against inline TEB stack limits (`NtCurrentTeb()`), caching results in a `16,384`-entry single-word atomic `wrap_cache` (~3 ns steady-state with zero hardcoded offsets or PDBs).
+4. **Zero-Dependency PE IAT Hooker + Drop-In `version.dll` Proxy:**
+   Patches `factorio.exe`'s Import Address Table in `DllMain(DLL_PROCESS_ATTACH)` for both static `/MT` Win32 Heap APIs (`HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`) and dynamic `/MD` UCRT/C++17 CRT APIs, safely forwarding pre-hook and private-heap pointers back to Windows. Compiling with `-DFA_PROXY_VERSION` exports all 17 `version.dll` APIs (lazily loading `%SystemRoot%\System32\version.dll` outside the loader lock) so you can drop `version.dll` straight into `Factorio\bin\x64\` with no injector.
+5. **Call-Site Promotion + 256B PC Locality Bucketing + L1d TLS Cache:**
+   Cold singleton sites (`< 32` allocations) pack tightly into per-class nursery arenas, while high-volume entity constructors, Lua GC pools, and temporary load-time churn sites promote into dedicated type-homogeneous arenas (up to `8,192`). Shifting caller PCs by 8 bits (`FA_PC_SHIFT=8`) co-locates paired allocations within the same constructor (such as Left & Right `TransportLine` lanes of a `TransportBelt`) while keeping distinct entity loaders isolated. A 2 KiB TLS lookaside cache prevents mid-tick lookups from polluting L2/L3.
+6. **Compact 32-Byte `PageMeta` + Geometric Slabs + Recycle Hysteresis:**
+   `PageMeta` is packed into exactly `32 bytes`. Dedicated arenas grow slabs geometrically from `64 KiB` up to `2 MiB` (`64 KiB` base quantum), always allocating from the lowest physical slab address (exact binary min-heap) and lowest free bitmap bit (`_BitScanForward64` / `__builtin_ctzll`). Large transient slabs are recycled immediately when emptied, while single-slab recycle hysteresis (`FA_RECYCLE_HYST=1`) retains the initial slab of tiny `0→1→0` scratch arenas so per-tick pathfinding/signal allocators never thrash `pool_lock`.
+7. **Lock-Free Worker TLS Magazine + 64B / Odd-64B Coloring:**
+   Worker threads (`!tls_is_main`) get a lock-free `64 × 16` per-arena TLS magazine (`FA_WTLS=1`, flushed automatically in `DllMain(DLL_THREAD_DETACH)`) for allocations `<= 8,256 B`, eliminating cross-core `Arena` spinlock bouncing during multi-threaded Factorio 2.0 ticks. All size classes `>= 240 B` are 64-byte aligned (`FA_ALIGN64=1`), classes `>= 512 B` use odd multiples of 64 bytes (`FA_ODD64=1`), and even-64B / small (`<= 160 B`) `>= 512 KiB` slabs reserve `4 KiB` of coloring slack (`FA_COLOR_KB=4`, `FA_EVEN_COLOR=1`) to stagger slab bases across all 64 L1d sets.
+
+## Prerequisites: Huge & Large Pages (`SeLockMemoryPrivilege`, Recommended)
+
+Without this privilege, `factorio_alloc_windows` automatically falls back to standard `4 KiB` demand-committed pages (still providing call-site arena isolation, 64B/odd-64B anti-aliasing, and lock-free worker TLS). Enabling `SeLockMemoryPrivilege` unlocks **true `1 GiB` Huge Pages** (and `2 MiB` Large Pages), which delivers the largest TLB speedup.
+
+### Windows 10 / 11 Pro & Enterprise (`secpol.msc`)
+
+1. Press `Win+R`, run `secpol.msc` (or `gpedit.msc`).
+2. Navigate to **Local Policies → User Rights Assignment → Lock pages in memory**.
+3. Add your Windows user account, click **OK**, and **sign out or reboot**.
+
+### Windows 10 / 11 Home (Built-In `secedit` — No Third-Party Tools Needed)
+
+Windows Home uses the same kernel as Pro and **fully supports `1 GiB` / `2 MiB` large pages**—it only lacks the `secpol.msc` GUI. You can grant `SeLockMemoryPrivilege` using the built-in `secedit` command from an **Administrator Command Prompt**:
+
+1. Find your account SID:
+   ```cmd
+   whoami /user
+   ```
+   Copy the `S-1-5-21-...` value shown next to your username.
+2. Export the current security policy:
+   ```cmd
+   secedit /export /cfg "%TEMP%\secpol.cfg"
+   ```
+3. Open `%TEMP%\secpol.cfg` in Notepad (`notepad "%TEMP%\secpol.cfg"`), find the `[Privilege Rights]` section, and add (or append to) the `SeLockMemoryPrivilege` line using your SID prefixed with `*`:
+   ```ini
+   [Privilege Rights]
+   SeLockMemoryPrivilege = *S-1-5-21-YOUR-SID-HERE
+   ```
+   *(If a `SeLockMemoryPrivilege = ...` line already exists, append `,*S-1-5-21-YOUR-SID-HERE` to the end of it.)*
+4. Import the updated policy and clean up the temporary files:
+   ```cmd
+   secedit /configure /db "%TEMP%\secpol.sdb" /cfg "%TEMP%\secpol.cfg" /areas USER_RIGHTS
+   del "%TEMP%\secpol.cfg" "%TEMP%\secpol.sdb"
+   ```
+5. **Sign out or reboot** for the new privilege to take effect.
+
+### Verifying Huge Pages Are Active
+
+* Run `whoami /priv` in Command Prompt/PowerShell — `SeLockMemoryPrivilege` should appear in the list (it shows as `Disabled` until a process requests it, which `factorio_alloc_windows` enables automatically at startup).
+* Run Factorio once with `FA_STATS=1`; the exit summary should report `1GiB HugePages: X.XX GiB` instead of `4KiB committed`.
+
+## Building (Windows x64)
+
+Requires only the Windows SDK / MSVC or MinGW-w64 (links only `kernel32.dll`):
+
+### Drop-In `version.dll` Proxy (Recommended — No Injector Required)
+* **MSVC** (x64 Native Tools Command Prompt for VS):
+  ```bat
+  cl /O2 /GL /MD /LD /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
+  ```
+* **MinGW-w64** (MSYS2 UCRT64 / MINGW64):
+  ```bash
+  x86_64-w64-mingw32-gcc -O3 -march=native -Wall -Wextra -shared -DFA_PROXY_VERSION factorio_alloc_windows.c -o version.dll
+  ```
+
+### Standalone Injectable DLL
+Omit `-DFA_PROXY_VERSION`:
+```bat
+cl /O2 /GL /MD /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
+```
+
+## Usage
+
+### Standalone / Steam Factorio
+1. Copy `version.dll` into your Factorio binary directory next to `factorio.exe` (e.g. `...\Factorio\bin\x64\version.dll`, or `...\SteamApps\common\Factorio\bin\x64\version.dll`).
+2. Launch Factorio normally (no Steam launch options required).
+3. To uninstall or revert to the stock Windows heap, delete or rename `version.dll` from `Factorio\bin\x64\`.
+
+### Benchmark Mode
+```powershell
+$env:FA_STATS = "1"
+.\factorio.exe --benchmark save.zip --benchmark-ticks 1000 --benchmark-runs 3
+```
+
+## Environment Variables
+
+All optimal settings are enabled by default. You can override them at runtime for tuning or profiling:
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `FA_POOL_GB` | `0` *(auto)* | Target budget (in GiB, `1`–`24`) of `1 GiB` Huge / `2 MiB` Large Page backing. `0` auto-sizes from available RAM (leaving ≥4 GiB headroom, capped at 60% RAM / 16 GiB) inside a 24 GiB virtual window with seamless `4 KiB` demand-commit overflow; `-1` disables huge/large pages. |
+| `FA_LAZY` | `1` | Materialize `1 GiB` huge/large page slices lazily on demand (`1`) vs. locking `FA_POOL_GB` upfront in `DllMain` (`0`). |
+| `FA_STATS` | `0` | Set to `1` to print `1 GiB`/`2 MiB`/`4 KiB` backing, `meta` usage, `wrap-misses`, and top 15 arenas (with PE RVAs) to `stderr` and `OutputDebugStringA` on exit. |
+| `FA_UNWRAP` | `1` | Unwrap statically linked CRT/C++ frames (`HeapAlloc` ← `_malloc_base` ← `malloc` ← `operator new`) via `.pdata` (`0` disables). |
+| `FA_PROMOTE` | `32` | Allocations before a `(size_class, caller_pc)` site promotes from nursery to a dedicated arena (`0` disables). |
+| `FA_PC_SHIFT` | `8` | Right-shift caller PC by `N` bits (`8` = 256 B bucket) to co-locate paired constructor allocations (e.g., Left/Right `TransportLine` lanes). |
+| `FA_GEOM_SLAB` | `2` | Geometric slab growth for dedicated arenas: `0` = fixed `64K`/`256K`, `1` = up to `1 MiB`, `2` = up to `2 MiB`. |
+| `FA_FULL_RECYCLE` | `1` | Reclaim 100%-emptied dedicated slabs down to 0 (`1`) vs. keeping 1 cached slab (`0`). |
+| `FA_RECYCLE_HYST` | `1` | Retain the single initial slab of tiny scratch arenas (`peak_pages <= min_slab_pages`) so `0→1→0` scratch sites never thrash `pool_lock`. |
+| `FA_WTLS` | `1` | Lock-free `64 × 16` per-arena TLS magazine on worker threads only (`!tls_is_main`, up to `8256 B`). |
+| `FA_ALIGN64` | `1` | 64-byte cache-line align all size classes `>= 240 B` (`2` aligns `>= 192 B`, `0` disables). |
+| `FA_ODD64` | `1` | Odd-64B stride anti-aliasing for all classes `>= 512 B` (`2` extends to `>= 256 B`, `0` power-of-2 only). |
+| `FA_COLOR` | `1` | Odd-64B stride coloring on power-of-2 size classes (`512 B` – `32 KiB`). |
+| `FA_SLACK_COLOR` | `1` | Zero-cost 64-byte base offset staggering inside natural slab/span tail slack. |
+| `FA_COLOR_KB` | `4` | Reserved L1d coloring slack in KiB (`0`–`60`) on `>= 512 KiB` slabs. |
+| `FA_EVEN_COLOR` | `1` | Apply `FA_COLOR_KB` only to even-64B and `<= 160 B` classes so odd-64B classes stay tightly packed. |
+| `FA_A48` | `0` | Up-align `33..48 B` allocations to `64 B` (`0` = dense `48 B` slots, `1` = `64 B`). |
+| `FA_A600` | `1` | Up-align `577..608 B` allocations (`640 B` when `FA_ODD64=0`, `704 B` when `FA_ODD64=1`). |
+| `FA_ALLOW_8B` | `1` | Pack `1..8 B` allocations into `8 B` slots (`0` uses `16 B`). |
+| `FA_TIGHT` | `0` | Use uncolored tight slots for `2120 B` (`2128 B`) and `4640 B` (`4640 B`). |
+| `FA_FORCE_INIT` | `0` | Set to `1` to force full 24 GiB pool initialization even for shell/wrapper processes (`cmd.exe`, `powershell.exe`, etc.). |
+
+## Factorio 2.0 / 2.1 Space Age Notes
+
+* The core engine—unified `24 GiB` pool with lazy `1 GiB` Huge Page slicing, portable `.pdata` unwrapper, nursery-to-dedicated promotion, geometric slabs, worker TLS magazine, and tail-slack coloring—is version-independent and works directly on Factorio 2.0/2.1 Space Age.
+* Because `FA_LAZY=1` is enabled by default, `factorio_alloc_windows` only locks the exact `1 GiB` slices your save actually touches (e.g., `5.00 GiB` for `fse.zip`, `8.00 GiB` for `dmb_main_research_prod.zip`) with zero startup stall. On very large multi-planet Space Age saves exceeding `16 GiB`, set `FA_POOL_GB` higher (up to `24`) or let overflow spill seamlessly into `4 KiB` demand-committed pages.
