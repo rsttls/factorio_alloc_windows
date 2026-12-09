@@ -1,0 +1,54 @@
+name: Build and Release Windows DLL
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile version.dll (drop-in proxy) and factorio_alloc.dll
+        shell: cmd
+        run: |
+          cl /nologo /O2 /GL /MT /LD /W3 /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
+          cl /nologo /O2 /GL /MT /LD /W3 factorio_alloc_windows.c /Fe:factorio_alloc.dll
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          Get-FileHash version.dll, factorio_alloc.dll -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Encoding ascii SHA256SUMS.txt
+
+      - name: Upload build artifacts (always available on Actions tab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: factorio_alloc_windows-x64
+          path: |
+            version.dll
+            factorio_alloc.dll
+            SHA256SUMS.txt
+
+      - name: Create GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            version.dll
+            factorio_alloc.dll
+            SHA256SUMS.txt
