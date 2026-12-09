@@ -376,7 +376,7 @@ static FA_TLS WtlsCache *tls_wtls_ptr;
 
 // Packed single-word atomic entry:
 // bit 63 = valid, bits [62:56] = flags (bit 56 = is_wrapper), bits [55:48] = qword_delta, bits [47:0] = pc
-static volatile uint64_t wrap_cache[WRAP_CACHE_SIZE];
+static FA_ALIGNED(64) volatile uint64_t wrap_cache[WRAP_CACHE_SIZE];
 static volatile uint32_t stat_wrap_misses;
 
 typedef struct {
@@ -760,11 +760,15 @@ static int looks_like_wrapper_site(uintptr_t pc, uint32_t func_size,
 FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
     uint64_t pc48 = (uint64_t)pc & 0x0000FFFFFFFFFFFFULL;
     // Include is_heap_direct bit in lookup hash/tag so HeapAlloc direct frames cache separately
-    uint64_t tag = pc48 | ((uint64_t)(is_heap_direct ? 1U : 0U) << 56);
-    uint32_t idx = (uint32_t)((pc48 >> 3) ^ (pc48 >> 12) ^ (uint64_t)is_heap_direct) & (WRAP_CACHE_SIZE - 1);
-    uint64_t entry = fa_atomic_load_u64(&wrap_cache[idx]);
-    if (FA_LIKELY((entry & 0x0100FFFFFFFFFFFFULL) == tag && (entry >> 63) != 0)) {
-        return (int32_t)((entry >> 48) & 0xFFU);
+    uint64_t tag  = pc48 | ((uint64_t)(is_heap_direct ? 1U : 0U) << 56);
+    uint64_t h    = hash64(tag);
+    uint32_t base = (uint32_t)(h & (WRAP_CACHE_SIZE - 4U));
+    for (uint32_t w = 0; w < 4U; w++) {
+        uint64_t entry = fa_atomic_load_u64(&wrap_cache[base + w]);
+        if (FA_LIKELY((entry & 0x0100FFFFFFFFFFFFULL) == tag && (entry >> 63) != 0)) {
+            return (int32_t)((entry >> 48) & 0xFFU);
+        }
+        if (entry == 0) break;
     }
 
     fa_atomic_fetch_add_u32(&stat_wrap_misses, 1U);
@@ -778,7 +782,28 @@ FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
     }
     uint64_t packed = (1ULL << 63) | ((uint64_t)(is_heap_direct ? 1U : 0U) << 56) |
                       ((uint64_t)(uint32_t)(d & 0xFF) << 48) | pc48;
-    fa_atomic_store_u64(&wrap_cache[idx], packed);
+    uint32_t victim = base + (uint32_t)((h >> 16) & 3U);
+    int placed = 0;
+    for (uint32_t w = 0; w < 4U; w++) {
+        uint64_t entry = fa_atomic_load_u64(&wrap_cache[base + w]);
+        if (entry == 0 || (entry & 0x0100FFFFFFFFFFFFULL) == tag) {
+            victim = base + w;
+            placed = 1;
+            break;
+        }
+    }
+    if (!placed) {
+        uint32_t rot = (uint32_t)((h >> 16) & 3U);
+        for (uint32_t w = 0; w < 4U; w++) {
+            uint32_t slot = base + ((rot + w) & 3U);
+            uint64_t entry = fa_atomic_load_u64(&wrap_cache[slot]);
+            if (((entry >> 48) & 0xFFU) == 0) {
+                victim = slot;
+                break;
+            }
+        }
+    }
+    fa_atomic_store_u64(&wrap_cache[victim], packed);
     return d;
 }
 

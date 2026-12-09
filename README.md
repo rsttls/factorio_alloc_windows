@@ -23,9 +23,11 @@ All benchmarks below were run in a single matched session (with 45-second therma
 
 | Allocator | Run 1 / 2 / 3 (ms) | Mean / Tick | Mean UPS | Min Tick Avg | vs. Stock Windows |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Stock Windows Heap** | `11.49 / 11.18 / 11.22` | 11.298 ms | 88.51 UPS | 9.96 ms | baseline |
-| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | `9.91 / 10.03 / 9.91` | 9.948 ms | 100.52 UPS | 8.72 ms | **+13.6% UPS** |
-| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **`8.98 / 8.98 / 8.87`** | **8.943 ms** | **111.82 UPS** | **7.65 ms** | **+26.3% UPS** |
+| **Stock Windows Heap** | `11.32 / 11.58 / 11.43` | 11.444 ms | 87.38 UPS | 10.23 ms | baseline |
+| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | `10.35 / 10.30 / 10.35` | 10.333 ms | 96.77 UPS | 8.93 ms | **+10.7% UPS** |
+| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **`9.66 / 9.58 / 10.76`** | **9.999 ms** | **100.01 UPS** | **8.38 ms** | **+14.5% UPS** |
+
+> **Note:** The Long Run (`2 × 10000` ticks) results below were measured prior to the 4-way set-associative `wrap_cache` + `/MT` build update and need to be retested.
 
 **Long Run (`2 × 10000` ticks, checksum `1638763765`):**
 
@@ -45,9 +47,11 @@ Run with `--benchmark-verbose all`, reporting steady-state ticks omitting the fi
 
 | Allocator | Steady Mean (Spread) | Effective UPS | Entity Update | Space Platforms | Control Behavior | Elec/Heat/Fluid/Circuit | Transport Lines | vs. Stock Windows |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Stock Windows Heap** | 25.335 ms (`647 µs`) | 39.47 UPS | 14,137 µs | 2,651 µs | **2,450 µs** | 1,891 µs | 1,311 µs | baseline |
-| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | 23.133 ms (`248 µs`) | 43.23 UPS | 12,634 µs | 2,633 µs | 2,497 µs | 1,752 µs | **1,255 µs** | +9.5% UPS |
-| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **21.688 ms (`170 µs`)** | **46.11 UPS** | **11,639 µs** | **2,548 µs** | 2,540 µs | **1,575 µs** | 1,267 µs | **+16.8% UPS** |
+| **Stock Windows Heap** | 25.538 ms (`745 µs`) | 39.16 UPS | 13,721 µs | 2,614 µs | 2,929 µs | 1,983 µs | 1,469 µs | baseline |
+| **`factorio_alloc_windows` — Standard Pages (4 KiB)** | 23.175 ms (`301 µs`) | 43.15 UPS | 12,232 µs | 2,577 µs | 2,879 µs | 1,829 µs | 1,402 µs | **+10.2% UPS** |
+| **`factorio_alloc_windows` — Huge Pages (1 GiB)** | **21.647 ms (`485 µs`)** | **46.20 UPS** | **11,395 µs** | **2,514 µs** | **2,797 µs** | **1,648 µs** | **1,274 µs** | **+18.0% UPS** |
+
+> **Note:** The Long Run (`2 × 10000` ticks) results below were measured prior to the 4-way set-associative `wrap_cache` + `/MT` build update and need to be retested.
 
 **Long Run (`2 × 10000` ticks, steady-state `60..9999`, checksum `1927952883`):**
 
@@ -66,7 +70,7 @@ Run with `--benchmark-verbose all`, reporting steady-state ticks omitting the fi
 2. **Loader-Lock-Safe Privilege Enablement:**
    Enables `SeLockMemoryPrivilege` via `ntdll!RtlAdjustPrivilege(4, ...)` instead of `advapi32!LookupPrivilegeValueA`, avoiding RPC calls to `lsass.exe` inside `DllMain` and removing any `advapi32.lib` link dependency.
 3. **Portable `.pdata` `UNWIND_INFO` Call-Site Unwrapper:**
-   Windows Factorio statically links the MSVC CRT (`/MT`), funneling allocations through `operator new` → `malloc` → `_malloc_base` → `HeapAlloc`. `factorio_alloc_windows` decodes each wrapper's stack frame delta once via `RtlLookupFunctionEntry` (including PGO chained `RUNTIME_FUNCTION`s), verifies return-site epilogue patterns, and bounds-checks against inline TEB stack limits (`NtCurrentTeb()`), caching results in a `16,384`-entry single-word atomic `wrap_cache` (~3 ns steady-state with zero hardcoded offsets or PDBs).
+   Windows Factorio statically links the MSVC CRT (`/MT`), funneling allocations through `operator new` → `malloc` → `_malloc_base` → `HeapAlloc`. `factorio_alloc_windows` decodes each wrapper's stack frame delta once via `RtlLookupFunctionEntry` (including PGO chained `RUNTIME_FUNCTION`s), verifies return-site epilogue patterns, and bounds-checks against inline TEB stack limits (`NtCurrentTeb()`), caching results in a `16,384`-entry 4-way set-associative `hash64` `wrap_cache` with wrapper-slot pinning (~3 ns steady-state with zero hardcoded offsets or PDBs).
 4. **Zero-Dependency PE IAT Hooker + Drop-In `version.dll` Proxy:**
    Patches `factorio.exe`'s Import Address Table in `DllMain(DLL_PROCESS_ATTACH)` for both static `/MT` Win32 Heap APIs (`HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`) and dynamic `/MD` UCRT/C++17 CRT APIs, safely forwarding pre-hook and private-heap pointers back to Windows. Compiling with `-DFA_PROXY_VERSION` exports all 17 `version.dll` APIs (lazily loading `%SystemRoot%\System32\version.dll` outside the loader lock) so you can drop `version.dll` straight into `Factorio\bin\x64\` with no injector.
 5. **Call-Site Promotion + 256B PC Locality Bucketing + L1d TLS Cache:**
@@ -124,7 +128,7 @@ Requires only the Windows SDK / MSVC or MinGW-w64 (links only `kernel32.dll`):
 ### Drop-In `version.dll` Proxy (Recommended — No Injector Required)
 * **MSVC** (x64 Native Tools Command Prompt for VS):
   ```bat
-  cl /O2 /GL /MD /LD /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
+  cl /O2 /GL /MT /LD /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
   ```
 * **MinGW-w64** (MSYS2 UCRT64 / MINGW64):
   ```bash
@@ -134,7 +138,7 @@ Requires only the Windows SDK / MSVC or MinGW-w64 (links only `kernel32.dll`):
 ### Standalone Injectable DLL
 Omit `-DFA_PROXY_VERSION`:
 ```bat
-cl /O2 /GL /MD /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
+cl /O2 /GL /MT /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
 ```
 
 ## Usage
