@@ -3,7 +3,7 @@
 //
 // Port of factorio_alloc.c (Linux LD_PRELOAD) to Windows x64 (MSVC / Clang-CL /
 // MinGW-w64) with full feature parity:
-// - Unified 24 GiB contiguous virtual window:
+// - Unified 128 GiB contiguous virtual window:
 //     * Uses Win10 1903+ / Win11 VirtualAlloc2 placeholders +
 //       MEM_EXTENDED_PARAMETER_NONPAGED_HUGE to lazily back the pool on demand
 //       in 1 GiB Huge Page slices (FA_LAZY=1), stepping down to 2 MiB Large
@@ -13,6 +13,7 @@
 //     * 2 MiB large-page-backed metadata (page_metas, pc_table, 16 MiB meta_lp_pool)
 // - 64 KiB base page quantum + compact 32-byte PageMeta:
 //     * 64 KiB -> 2 MiB geometric slabs for small/medium classes (<= 32832 B)
+//     * Power-of-two aligned arenas (128 B .. 32 KiB) for aligned allocations
 //     * K x 64 KiB colored multi-page spans for large arrays (> 32832 B)
 //     * VirtualAlloc OS fallback if pool is exceeded or alignment > 64 KiB
 // - Fast Windows x64 call-site unwrapper using .pdata UNWIND_INFO
@@ -23,6 +24,7 @@
 // - Call-site promotion (up to 8192 arenas) + 256 B PC locality bucketing
 //   (FA_PC_SHIFT=8) + 2 KiB TLS lookaside cache
 // - Exact binary min-heap per arena + lowest-bit bitmap compaction +
+//   next-fit within the current slab (FA_NEXT_FIT) +
 //   single-slab recycle hysteresis (FA_RECYCLE_HYST=1)
 // - Lock-free 64 x 16 per-arena TLS magazine for worker threads only
 //   (flushed automatically in DllMain DLL_THREAD_DETACH)
@@ -35,12 +37,12 @@
 //
 // Building (zero external dependencies — links only kernel32.dll):
 //   1) Drop-in version.dll proxy (MSVC x64 Native Tools Command Prompt):
-//        cl /O2 /GL /MD /LD /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
+//        cl /O2 /GL /MT /LD /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
 //      (MinGW-w64):
 //        x86_64-w64-mingw32-gcc -O3 -march=native -Wall -Wextra -shared -DFA_PROXY_VERSION factorio_alloc_windows.c -o version.dll
 //
 //   2) Standalone injectable DLL (omit -DFA_PROXY_VERSION):
-//        cl /O2 /GL /MD /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
+//        cl /O2 /GL /MT /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
 // ============================================================================
 
 #ifndef _WIN64
@@ -102,6 +104,7 @@
 #include <stddef.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 
@@ -142,6 +145,8 @@
   #define FA_UNLIKELY(x)   (x)
   #define FA_PAUSE()       _mm_pause()
   #define FA_EXPORT        __declspec(dllexport)
+  #define FA_NOAVX_ATTR
+  #define FA_HOOK_FN       FA_NOINLINE
 #else
   #define FA_INLINE        static inline __attribute__((always_inline))
   #define FA_NOINLINE      __attribute__((noinline))
@@ -151,6 +156,12 @@
   #define FA_UNLIKELY(x)   __builtin_expect(!!(x), 0)
   #define FA_PAUSE()       __builtin_ia32_pause()
   #define FA_EXPORT        __declspec(dllexport)
+  #define FA_NOAVX_ATTR    __attribute__((target("no-avx")))
+  #if defined(__GNUC__) && !defined(__clang__)
+    #define FA_HOOK_FN     FA_NOINLINE __attribute__((optimize("no-omit-frame-pointer"), target("no-avx")))
+  #else
+    #define FA_HOOK_FN     FA_NOINLINE __attribute__((target("no-avx")))
+  #endif
 #endif
 
 #define FA_STATIC_ASSERT(cond, name) typedef char fa_static_assert_##name[(cond) ? 1 : -1]
@@ -168,6 +179,38 @@ FA_INLINE uint32_t fa_ctz64(uint64_t x) {
 #endif
 }
 
+FA_INLINE uint32_t fa_clz64(uint64_t x) {
+#ifdef _MSC_VER
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return 63U - (uint32_t)idx;
+#else
+    return (uint32_t)__builtin_clzll(x);
+#endif
+}
+
+FA_NOAVX_ATTR
+FA_INLINE uint8_t fa_atomic_load_u8(volatile uint8_t *p) {
+#ifdef _MSC_VER
+    uint8_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_NOAVX_ATTR
+FA_INLINE void fa_atomic_store_u8(volatile uint8_t *p, uint8_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_NOAVX_ATTR
 FA_INLINE int32_t fa_atomic_load_i32(volatile int32_t *p) {
 #ifdef _MSC_VER
     int32_t v = *p;
@@ -178,6 +221,16 @@ FA_INLINE int32_t fa_atomic_load_i32(volatile int32_t *p) {
 #endif
 }
 
+FA_NOAVX_ATTR
+FA_INLINE int32_t fa_atomic_load_i32_relaxed(volatile int32_t *p) {
+#ifdef _MSC_VER
+    return *p;
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_i32(volatile int32_t *p, int32_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -187,6 +240,16 @@ FA_INLINE void fa_atomic_store_i32(volatile int32_t *p, int32_t v) {
 #endif
 }
 
+FA_NOAVX_ATTR
+FA_INLINE int32_t fa_atomic_xchg_i32(volatile int32_t *p, int32_t v) {
+#ifdef _MSC_VER
+    return (int32_t)_InterlockedExchange((volatile long *)p, (long)v);
+#else
+    return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
+#endif
+}
+
+FA_NOAVX_ATTR
 FA_INLINE int fa_atomic_cas_i32(volatile int32_t *p, int32_t expected, int32_t desired) {
 #ifdef _MSC_VER
     return _InterlockedCompareExchange((volatile long *)p, (long)desired, (long)expected) == (long)expected;
@@ -195,6 +258,7 @@ FA_INLINE int fa_atomic_cas_i32(volatile int32_t *p, int32_t expected, int32_t d
 #endif
 }
 
+FA_NOAVX_ATTR
 FA_INLINE uint16_t fa_atomic_load_u16(volatile uint16_t *p) {
 #ifdef _MSC_VER
     uint16_t v = *p;
@@ -205,6 +269,7 @@ FA_INLINE uint16_t fa_atomic_load_u16(volatile uint16_t *p) {
 #endif
 }
 
+FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_u16(volatile uint16_t *p, uint16_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -214,6 +279,7 @@ FA_INLINE void fa_atomic_store_u16(volatile uint16_t *p, uint16_t v) {
 #endif
 }
 
+FA_NOAVX_ATTR
 FA_INLINE uint32_t fa_atomic_load_u32(volatile uint32_t *p) {
 #ifdef _MSC_VER
     uint32_t v = *p;
@@ -224,6 +290,17 @@ FA_INLINE uint32_t fa_atomic_load_u32(volatile uint32_t *p) {
 #endif
 }
 
+FA_NOAVX_ATTR
+FA_INLINE void fa_atomic_store_u32(volatile uint32_t *p, uint32_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_NOAVX_ATTR
 FA_INLINE uint32_t fa_atomic_fetch_add_u32(volatile uint32_t *p, uint32_t add) {
 #ifdef _MSC_VER
     return (uint32_t)_InterlockedExchangeAdd((volatile long *)p, (long)add);
@@ -232,6 +309,7 @@ FA_INLINE uint32_t fa_atomic_fetch_add_u32(volatile uint32_t *p, uint32_t add) {
 #endif
 }
 
+FA_NOAVX_ATTR
 FA_INLINE uint64_t fa_atomic_load_u64(volatile uint64_t *p) {
 #ifdef _MSC_VER
     uint64_t v = *p;
@@ -242,6 +320,7 @@ FA_INLINE uint64_t fa_atomic_load_u64(volatile uint64_t *p) {
 #endif
 }
 
+FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_u64(volatile uint64_t *p, uint64_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -251,29 +330,49 @@ FA_INLINE void fa_atomic_store_u64(volatile uint64_t *p, uint64_t v) {
 #endif
 }
 
-FA_INLINE void spin_lock(volatile int32_t *lk) {
+FA_NOAVX_ATTR
+FA_INLINE uint64_t fa_atomic_fetch_add_u64(volatile uint64_t *p, uint64_t add) {
 #ifdef _MSC_VER
-    while (_InterlockedExchange((volatile long *)lk, 1L) != 0L) {
-        while (*lk != 0) {
-            FA_PAUSE();
-        }
-    }
+    return (uint64_t)_InterlockedExchangeAdd64((volatile long long *)p, (long long)add);
 #else
-    while (__atomic_exchange_n(lk, 1, __ATOMIC_ACQUIRE) != 0) {
-        while (__atomic_load_n(lk, __ATOMIC_RELAXED) != 0) {
-            FA_PAUSE();
-        }
-    }
+    return __atomic_fetch_add(p, add, __ATOMIC_RELAXED);
 #endif
 }
 
-FA_INLINE void spin_unlock(volatile int32_t *lk) {
-#ifdef _MSC_VER
-    _ReadWriteBarrier();
-    *lk = 0;
-#else
-    __atomic_store_n(lk, 0, __ATOMIC_RELEASE);
-#endif
+// Dynamic Win8+ ntdll!RtlWaitOnAddress / RtlWakeAddressSingle (zero extra link deps)
+typedef LONG (WINAPI *PFN_RtlWaitOnAddress)(volatile VOID *, PVOID, SIZE_T, PLARGE_INTEGER);
+typedef VOID (WINAPI *PFN_RtlWakeAddressSingle)(PVOID);
+static PFN_RtlWaitOnAddress     pRtlWaitOnAddress;
+static PFN_RtlWakeAddressSingle pRtlWakeAddressSingle;
+
+FA_INLINE void fa_lock(volatile int32_t *lk) {
+    if (FA_LIKELY(fa_atomic_cas_i32(lk, 0, 1))) {
+        return;
+    }
+    for (int i = 0; i < 256; i++) {
+        if (fa_atomic_load_i32_relaxed(lk) == 0 && fa_atomic_cas_i32(lk, 0, 1)) {
+            return;
+        }
+        FA_PAUSE();
+    }
+    if (pRtlWaitOnAddress) {
+        int32_t two = 2;
+        while (fa_atomic_xchg_i32(lk, 2) != 0) {
+            pRtlWaitOnAddress(lk, &two, sizeof(int32_t), NULL);
+        }
+    } else {
+        while (fa_atomic_xchg_i32(lk, 1) != 0) {
+            SwitchToThread();
+        }
+    }
+}
+
+FA_INLINE void fa_unlock(volatile int32_t *lk) {
+    if (FA_UNLIKELY(fa_atomic_xchg_i32(lk, 0) == 2)) {
+        if (pRtlWakeAddressSingle) {
+            pRtlWakeAddressSingle((PVOID)(uintptr_t)lk);
+        }
+    }
 }
 
 // ============================================================================
@@ -282,23 +381,24 @@ FA_INLINE void spin_unlock(volatile int32_t *lk) {
 #define PAGE_SHIFT        16ULL                        // 64 KiB base quantum
 #define PAGE_SIZE_FA      (1ULL << PAGE_SHIFT)         // 65,536 B
 #define MED_SLAB_PAGES    4U                           // 256 KiB for > 1024 B classes
-#define MAX_POOL_GB       24ULL                        // 24 GiB contiguous virtual window
-#define MAX_PAGES         ((MAX_POOL_GB << 30) >> PAGE_SHIFT) // 393,216 pages
-#define PAGE_BM_WORDS     (MAX_PAGES / 64)             // 6,144 words (48 KiB)
-#define PAGE_BM_L1_WORDS  (PAGE_BM_WORDS / 64)         // 96 words
+#define MAX_POOL_GB       128ULL                       // Up to 128 GiB contiguous virtual window
+#define MAX_PAGES         ((MAX_POOL_GB << 30) >> PAGE_SHIFT) // 2,097,152 pages
+#define PAGE_BM_WORDS     (MAX_PAGES / 64)             // 32,768 words (256 KiB)
+#define PAGE_BM_L1_WORDS  (PAGE_BM_WORDS / 64)         // 512 words
 
 #define COMMIT_CHUNK_SHIFT 21ULL                       // 2 MiB lazy commit quantum
 #define COMMIT_CHUNK_BYTES (1ULL << COMMIT_CHUNK_SHIFT)
 #define COMMIT_PAGES_SHIFT (COMMIT_CHUNK_SHIFT - PAGE_SHIFT) // 5 (32 base pages / 2 MiB)
-#define MAX_COMMIT_CHUNKS  ((MAX_POOL_GB << 30) >> COMMIT_CHUNK_SHIFT) // 12,288 chunks
-#define COMMIT_BM_WORDS    (MAX_COMMIT_CHUNKS / 64)    // 192 words (1.5 KiB)
+#define MAX_COMMIT_CHUNKS  ((MAX_POOL_GB << 30) >> COMMIT_CHUNK_SHIFT) // 65,536 chunks
+#define COMMIT_BM_WORDS    (MAX_COMMIT_CHUNKS / 64)    // 1,024 words (8 KiB)
 
 #define MAX_CLASSES       128
 #define MAX_LUT_IDX       2053                         // (32832 + 15) >> 4
 #define MAX_ARENAS        8192
 #define PC_TABLE_SIZE     131072                       // Power of 2
 #define WRAP_CACHE_SIZE   16384
-#define MAX_OS_FALLBACKS  16384
+#define OS_INIT_CAP       16384U
+#define OS_TOMBSTONE      ((void *)(uintptr_t)1)
 
 #define KIND_FREE         0
 #define KIND_SLAB_HEAD    1
@@ -307,10 +407,7 @@ FA_INLINE void spin_unlock(volatile int32_t *lk) {
 #define KIND_LARGE_TAIL   4
 
 typedef struct {
-    union {
-        uint64_t *bm;         // KIND_SLAB_HEAD: bitmap storage (bm[-1] holds bm_cap)
-        size_t    usable_bytes; // KIND_LARGE_HEAD: exact usable capacity
-    };
+    uint64_t *bm;             // KIND_SLAB_HEAD: bitmap storage (bm[-1] holds bm_cap); preserved across reuse
     uint32_t  head_page;      // head page index for SLAB_TAIL / LARGE_TAIL
     uint32_t  free_count;     // KIND_SLAB_HEAD: free slots; KIND_LARGE_HEAD: span npages
     uint32_t  num_slots;      // KIND_SLAB_HEAD: total slots in slab
@@ -334,14 +431,17 @@ typedef struct __attribute__((aligned(64))) Arena_s {
     uint32_t *avail_heap;     // binary min-heap of PageMeta indices ordered by physical page
     uint32_t  avail_len;
     uint32_t  avail_cap;
-    uint32_t  live_pages;
+    volatile uint32_t live_pages;
     uint32_t  peak_pages;
-    uint32_t  slabs_minted;
-    uint32_t  color_seq;
+    uint32_t  cur_pidx;       // slab of the previous allocation
+    uint32_t  cur_slot;
     uintptr_t caller_pc;
+    uint16_t  color_seq;
+    uint8_t   slabs_minted;   // saturates at 5, only the geometric slab growth reads it
     uint8_t   base_class;
     uint8_t   min_slab_pages;
     uint8_t   is_nursery;
+    uint8_t   no_color;
 } Arena;
 FA_STATIC_ASSERT(sizeof(Arena) == 64, arena_64_bytes);
 
@@ -367,12 +467,16 @@ typedef struct {
     uint16_t count;
     void    *ptrs[WTLS_DEPTH];
 } WtlsBucket;
-typedef struct {
-    WtlsBucket b[WTLS_BUCKETS];
+typedef struct WtlsCache {
+    WtlsBucket        b[WTLS_BUCKETS];
+    struct WtlsCache *next_free;
 } WtlsCache;
+
+#define WTLS_EXITED ((WtlsCache *)(uintptr_t)1)
 
 static FA_TLS int        tls_is_main;
 static FA_TLS WtlsCache *tls_wtls_ptr;
+static WtlsCache        *wtls_free_list;
 
 // Packed single-word atomic entry:
 // bit 63 = valid, bits [62:56] = flags (bit 56 = is_wrapper), bits [55:48] = qword_delta, bits [47:0] = pc
@@ -387,20 +491,22 @@ typedef struct {
 
 static uint8_t          *pool_base;
 static volatile uint64_t pool_size;
-static size_t            pool_large_bytes;
-static size_t            pool_huge_1g_bytes;
-static size_t            pool_large_2m_bytes;
-static size_t            pool_4k_commit_bytes;
+static volatile uint64_t pool_large_bytes;
+static volatile uint64_t pool_huge_1g_bytes;
+static volatile uint64_t pool_large_2m_bytes;
+static volatile uint64_t pool_4k_commit_bytes;
 static size_t            pool_large_budget;
 static size_t            pool_placeholder_off;
 static int               pool_uses_placeholders;
+static volatile int32_t  slice_state[MAX_POOL_GB]; // 0=candidate, 2=ready, 3=quarantined
 static int               pool_huge_1g_failed;
 static int               pool_large_2m_failed;
+static volatile int32_t  huge_lock;
 static uint32_t          pool_total_pages;
-static uint32_t          pool_high_water;
-static uint32_t          pool_live_pages;
-static uint32_t          pool_peak_pages;
-static int               pool_has_large_pages;
+static volatile uint32_t pool_high_water;
+static volatile uint32_t pool_live_pages;
+static volatile uint32_t pool_peak_pages;
+static volatile int32_t  pool_has_large_pages;
 static volatile int32_t  pool_lock;
 static uintptr_t         exe_base;
 static size_t            exe_image_size;
@@ -409,33 +515,38 @@ static HANDLE            process_heap;
 // Global free 64 KiB page bitmap (bit 1 = free, bit 0 = allocated)
 static uint64_t          page_bm_l2[PAGE_BM_WORDS];
 static uint64_t          page_bm_l1[PAGE_BM_L1_WORDS];
-static uint64_t          commit_bm[COMMIT_BM_WORDS];
+static volatile uint64_t commit_bm[COMMIT_BM_WORDS];
 static volatile uint32_t large_color_seq;
 
-// Metadata bump pool (16 MiB 2 MiB-large-page prefix + 128 MiB reserved overflow)
+// Metadata bump pool (16 MiB 2 MiB-large-page prefix + 128 MiB reserved overflow) + size-segregated free lists
 #define META_LP_BYTES    (16ULL << 20)
 #define META_POOL_BYTES  (128ULL << 20)
+#define META_BUCKETS     11
 static uint8_t          *meta_lp_pool;
-static size_t            meta_lp_bump;
+static volatile uint64_t meta_lp_bump;
 static uint8_t          *meta_pool;
-static size_t            meta_bump;
+static volatile uint64_t meta_bump;
 static size_t            meta_committed;
 static volatile int32_t  meta_lock;
+static void             *meta_freelists[META_BUCKETS];
 
 static PageMeta         *page_metas;
 static Arena             arenas[MAX_ARENAS];
 static uint32_t          num_classes;
 static uint32_t          class_slots[MAX_CLASSES];
 static uint16_t          nursery_arena[MAX_CLASSES];
-static uint16_t          next_arena;
+static volatile uint16_t aligned_arena_id[9]; // 128 B .. 32 KiB power-of-two aligned arenas
+static volatile uint16_t next_arena;
 static uint8_t           size_lut[MAX_LUT_IDX + 1];
 static uint8_t           class_8b = 0xFF;
 
 static PcSite           *pc_table;
 static volatile int32_t  pc_lock;
 
-static OsAllocEntry      os_allocs[MAX_OS_FALLBACKS];
-static volatile uint32_t os_alloc_count;
+static OsAllocEntry     *os_table;
+static uint32_t          os_cap;
+static volatile uint32_t os_count;
+static uint32_t          os_used;
 static volatile int32_t  os_lock;
 
 // Runtime configuration flags (matching Linux defaults)
@@ -456,10 +567,20 @@ static int               cfg_color_kb     = 4;
 static int               cfg_even_color   = 1;
 static int               cfg_a48          = 0;
 static int               cfg_a600         = 1;
-static int               cfg_allow_8b     = 1;
+static int               cfg_allow_8b     = 0;
 static int               cfg_tight_big    = 0;
+static int               cfg_next_fit     = 1;  // keep filling the previous slab in slot order
 static int               cfg_stats        = 0;
 static volatile int32_t  init_state       = 0;
+
+#ifdef FA_TESTING
+static int               test_fail_huge   = 0;  // 1 fails Huge/Large page alloc, 2 also fails placeholder restore
+#define TEST_FAIL_HUGE    (test_fail_huge >= 1)
+#define TEST_FAIL_RESTORE (test_fail_huge >= 2)
+#else
+#define TEST_FAIL_HUGE    0
+#define TEST_FAIL_RESTORE 0
+#endif
 
 // Dynamic Win10 1803+ API pointer (resolved via GetModuleHandleA("kernelbase.dll"))
 typedef PVOID (WINAPI *PFN_VirtualAlloc2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
@@ -481,6 +602,7 @@ typedef void  *(__cdecl *PFN_aligned_malloc)(size_t, size_t);
 typedef void  *(__cdecl *PFN_aligned_realloc)(void *, size_t, size_t);
 typedef void   (__cdecl *PFN_aligned_free)(void *);
 typedef size_t (__cdecl *PFN_aligned_msize)(void *, size_t, size_t);
+typedef void  *(__cdecl *PFN_new_aligned)(size_t, size_t);
 typedef void   (__cdecl *PFN_delete_sized)(void *, size_t);
 typedef void   (__cdecl *PFN_delete_sized_aligned)(void *, size_t, size_t);
 
@@ -489,6 +611,8 @@ static PFN_HeapReAlloc          orig_HeapReAlloc;
 static PFN_HeapFree             orig_HeapFree;
 static PFN_HeapSize             orig_HeapSize;
 static PFN_malloc               orig_malloc;
+static PFN_malloc               orig_new;
+static PFN_new_aligned          orig_new_aligned;
 static PFN_calloc               orig_calloc;
 static PFN_realloc              orig_realloc;
 static PFN_free                 orig_free;
@@ -504,6 +628,7 @@ static PFN_aligned_realloc      orig_aligned_realloc;
 static PFN_aligned_free         orig_aligned_free;
 static PFN_aligned_msize        orig_aligned_msize;
 
+FA_NOAVX_ATTR
 FA_INLINE uint64_t hash64(uint64_t k) {
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
@@ -533,6 +658,16 @@ static int streq_ci(const char *a, const char *b) {
     return (*a == '\0' && *b == '\0');
 }
 
+static int starts_with_ci(const char *s, const char *prefix) {
+    while (*prefix) {
+        char a = *s++, b = *prefix++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
 static int env_flag(const char *name, int def) {
     char buf[64];
     DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
@@ -549,32 +684,67 @@ static void write_stderr_raw(const char *s, size_t len) {
     OutputDebugStringA(s);
 }
 
-static void *meta_alloc(size_t bytes) {
-    bytes = (bytes + 63ULL) & ~63ULL;
-    spin_lock(&meta_lock);
-    if (meta_lp_pool && meta_lp_bump + bytes <= META_LP_BYTES) {
-        void *p = meta_lp_pool + meta_lp_bump;
-        meta_lp_bump += bytes;
-        spin_unlock(&meta_lock);
+FA_INLINE int meta_bucket(size_t bytes) {
+    if (bytes <= 64ULL) return 0;
+    uint32_t lg = 64U - fa_clz64(bytes - 1ULL);
+    return (lg <= 6U) ? 0 : (int)(lg - 6U);
+}
+
+static void *meta_alloc(size_t bytes, size_t *actual_bytes) {
+    if (bytes > (64ULL << 10)) {
+        size_t rsz = (bytes + 4095ULL) & ~4095ULL;
+        void *p = VirtualAlloc(NULL, rsz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) return NULL;
+        if (actual_bytes) *actual_bytes = rsz;
         return p;
     }
-    if (!meta_pool || meta_bump + bytes > META_POOL_BYTES) {
-        spin_unlock(&meta_lock);
-        return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    int bk = meta_bucket(bytes);
+    size_t bsz = 64ULL << bk;
+    if (actual_bytes) *actual_bytes = bsz;
+
+    fa_lock(&meta_lock);
+    void *fl = meta_freelists[bk];
+    if (fl) {
+        meta_freelists[bk] = *(void **)fl;
+        fa_unlock(&meta_lock);
+        return fl;
     }
-    if (meta_bump + bytes > meta_committed) {
-        size_t need = ((meta_bump + bytes) + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
-        if (need > META_POOL_BYTES) need = META_POOL_BYTES;
-        if (!VirtualAlloc(meta_pool + meta_committed, need - meta_committed, MEM_COMMIT, PAGE_READWRITE)) {
-            spin_unlock(&meta_lock);
-            return NULL;
+    if (meta_lp_pool && meta_lp_bump + bsz <= META_LP_BYTES) {
+        void *p = meta_lp_pool + meta_lp_bump;
+        fa_atomic_store_u64(&meta_lp_bump, meta_lp_bump + bsz);
+        fa_unlock(&meta_lock);
+        return p;
+    }
+    if (meta_pool && meta_bump + bsz <= META_POOL_BYTES) {
+        if (meta_bump + bsz > meta_committed) {
+            size_t need = ((meta_bump + bsz) + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+            if (need > META_POOL_BYTES) need = META_POOL_BYTES;
+            if (!VirtualAlloc(meta_pool + meta_committed, need - meta_committed, MEM_COMMIT, PAGE_READWRITE)) {
+                fa_unlock(&meta_lock);
+                return NULL;
+            }
+            meta_committed = need;
         }
-        meta_committed = need;
+        void *p = meta_pool + meta_bump;
+        fa_atomic_store_u64(&meta_bump, meta_bump + bsz);
+        fa_unlock(&meta_lock);
+        return p;
     }
-    void *p = meta_pool + meta_bump;
-    meta_bump += bytes;
-    spin_unlock(&meta_lock);
-    return p;
+    fa_unlock(&meta_lock);
+    return VirtualAlloc(NULL, bsz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+static void meta_free(void *p, size_t bytes) {
+    if (!p || bytes == 0) return;
+    if (bytes > (64ULL << 10)) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+    int bk = meta_bucket(bytes);
+    fa_lock(&meta_lock);
+    *(void **)p = meta_freelists[bk];
+    meta_freelists[bk] = p;
+    fa_unlock(&meta_lock);
 }
 
 // ============================================================================
@@ -757,7 +927,30 @@ static int looks_like_wrapper_site(uintptr_t pc, uint32_t func_size,
     return 0;
 }
 
+FA_NOAVX_ATTR
 FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
+    if (pc < 0x10000ULL) return 0;
+    if (!is_heap_direct) {
+        const uint8_t *ins = (const uint8_t *)pc;
+        uint8_t b0 = ins[0];
+        if (b0 != 0x48 && b0 != 0x4c && b0 != 0x41 && b0 != 0xc3 && (b0 < 0x58 || b0 > 0x5f)) {
+            return 0;
+        }
+        if ((pc & 4095ULL) <= 4093ULL) {
+            if (b0 == 0x48) {
+                if (!((ins[1] == 0x85 && ins[2] == 0xc0) ||
+                      (ins[1] == 0x83 && ins[2] == 0xc4) ||
+                      (ins[1] == 0x8b && (ins[2] & 0xc7) == 0x44))) {
+                    return 0;
+                }
+            } else if (b0 == 0x4c) {
+                if (!(ins[1] == 0x8b && (ins[2] & 0xc7) == 0x44)) return 0;
+            } else if (b0 == 0x41) {
+                if (ins[1] < 0x58 || ins[1] > 0x5f) return 0;
+            }
+        }
+    }
+
     uint64_t pc48 = (uint64_t)pc & 0x0000FFFFFFFFFFFFULL;
     // Include is_heap_direct bit in lookup hash/tag so HeapAlloc direct frames cache separately
     uint64_t tag  = pc48 | ((uint64_t)(is_heap_direct ? 1U : 0U) << 56);
@@ -771,14 +964,14 @@ FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
         if (entry == 0) break;
     }
 
-    fa_atomic_fetch_add_u32(&stat_wrap_misses, 1U);
+    if (FA_UNLIKELY(cfg_stats)) {
+        fa_atomic_fetch_add_u32(&stat_wrap_misses, 1U);
+    }
     int32_t d = 0;
-    if (pc >= 0x10000ULL) {
-        uint32_t fsz = 0, foff = 0, frem = 0;
-        int32_t q = pdata_frame_qwords(pc, &fsz, &foff, &frem);
-        if (q > 0 && looks_like_wrapper_site(pc, fsz, foff, frem, is_heap_direct)) {
-            d = q;
-        }
+    uint32_t fsz = 0, foff = 0, frem = 0;
+    int32_t q = pdata_frame_qwords(pc, &fsz, &foff, &frem);
+    if (q > 0 && looks_like_wrapper_site(pc, fsz, foff, frem, is_heap_direct)) {
+        d = q;
     }
     uint64_t packed = (1ULL << 63) | ((uint64_t)(is_heap_direct ? 1U : 0U) << 56) |
                       ((uint64_t)(uint32_t)(d & 0xFF) << 48) | pc48;
@@ -807,14 +1000,28 @@ FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
     return d;
 }
 
+FA_NOAVX_ATTR
+FA_INLINE void fa_get_stack_bounds(ULONG_PTR *out_lo, ULONG_PTR *out_hi) {
+#ifdef _MSC_VER
+    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
+    *out_lo = (ULONG_PTR)tib->StackLimit;
+    *out_hi = (ULONG_PTR)tib->StackBase;
+#else
+    ULONG_PTR hi, lo;
+    __asm__("movq %%gs:8, %0\n\tmovq %%gs:16, %1" : "=r"(hi), "=r"(lo));
+    *out_lo = lo;
+    *out_hi = hi;
+#endif
+}
+
+FA_NOAVX_ATTR
 FA_INLINE uintptr_t resolve_caller_slot(uintptr_t *ret_slot, int is_heap_direct) {
     uintptr_t pc = *ret_slot;
     if (!cfg_unwrap) return pc;
 
     // Inline 2-instruction TEB stack-bounds read (gs:[0x08]=StackBase, gs:[0x10]=StackLimit)
-    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
-    ULONG_PTR stack_lo = (ULONG_PTR)tib->StackLimit;
-    ULONG_PTR stack_hi = (ULONG_PTR)tib->StackBase;
+    ULONG_PTR stack_lo, stack_hi;
+    fa_get_stack_bounds(&stack_lo, &stack_hi);
 
     uintptr_t *cur = ret_slot;
     for (int depth = 0; depth < 4; depth++) {
@@ -835,13 +1042,15 @@ FA_INLINE uintptr_t resolve_caller_slot(uintptr_t *ret_slot, int is_heap_direct)
 #else
   // On MinGW-w64 GCC/Clang, verify that the frame-pointer return slot matches __builtin_return_address(0)
   // (scanning up to 8 qwords above RBP in case Win64 SEH pushed callee-saved registers before RBP).
+  FA_NOAVX_ATTR
   FA_INLINE uintptr_t resolve_caller_gcc(uintptr_t pc, uintptr_t *fp_slot, int is_heap_direct) {
       if (!cfg_unwrap) return pc;
       if (FA_LIKELY(*fp_slot == pc)) {
           return resolve_caller_slot(fp_slot, is_heap_direct);
       }
-      const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
-      ULONG_PTR stack_hi = (ULONG_PTR)tib->StackBase;
+      ULONG_PTR stack_lo, stack_hi;
+      fa_get_stack_bounds(&stack_lo, &stack_hi);
+      (void)stack_lo;
       for (int k = 1; k <= 8; k++) {
           if ((ULONG_PTR)(fp_slot + k + 1) > stack_hi) break;
           if (fp_slot[k] == pc) return resolve_caller_slot(fp_slot + k, is_heap_direct);
@@ -855,13 +1064,6 @@ FA_INLINE uintptr_t resolve_caller_slot(uintptr_t *ret_slot, int is_heap_direct)
 // ============================================================================
 // Global 64 KiB Free-Page Bitmap & Lazy 2 MiB Commit Manager
 // ============================================================================
-FA_INLINE void page_bm_set_free(uint32_t p) {
-    uint32_t w = p >> 6;
-    uint32_t b = p & 63U;
-    page_bm_l2[w] |= (1ULL << b);
-    page_bm_l1[w >> 6] |= (1ULL << (w & 63U));
-}
-
 FA_INLINE void page_bm_clear_free(uint32_t p) {
     uint32_t w = p >> 6;
     uint32_t b = p & 63U;
@@ -871,8 +1073,49 @@ FA_INLINE void page_bm_clear_free(uint32_t p) {
     }
 }
 
-FA_INLINE int page_bm_is_free(uint32_t p) {
-    return (int)((page_bm_l2[p >> 6] >> (p & 63U)) & 1ULL);
+static void page_bm_set_range(uint32_t p, uint32_t npages) {
+    uint32_t end = p + npages;
+    while (p < end) {
+        uint32_t w = p >> 6;
+        uint32_t b = p & 63U;
+        uint32_t take = 64U - b;
+        if (take > end - p) take = end - p;
+        uint64_t mask = (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << b);
+        page_bm_l2[w] |= mask;
+        page_bm_l1[w >> 6] |= (1ULL << (w & 63U));
+        p += take;
+    }
+}
+
+static void page_bm_clear_range(uint32_t p, uint32_t npages) {
+    uint32_t end = p + npages;
+    while (p < end) {
+        uint32_t w = p >> 6;
+        uint32_t b = p & 63U;
+        uint32_t take = 64U - b;
+        if (take > end - p) take = end - p;
+        uint64_t mask = (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << b);
+        uint64_t nw = (page_bm_l2[w] &= ~mask);
+        if (nw == 0) {
+            page_bm_l1[w >> 6] &= ~(1ULL << (w & 63U));
+        }
+        p += take;
+    }
+}
+
+static void commit_bm_set_range(uint32_t c_start, uint32_t c_cnt) {
+    uint32_t c = c_start;
+    uint32_t end = c_start + c_cnt;
+    while (c < end) {
+        uint32_t w = c >> 6;
+        uint32_t b = c & 63U;
+        uint32_t take = 64U - b;
+        if (take > end - c) take = end - c;
+        uint64_t mask = (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << b);
+        uint64_t cur = fa_atomic_load_u64(&commit_bm[w]);
+        fa_atomic_store_u64(&commit_bm[w], cur | mask);
+        c += take;
+    }
 }
 
 // ABI-exact Win10 1803+/1903+ VirtualAlloc2 extended parameter structs (SDK-independent)
@@ -898,54 +1141,53 @@ FA_STATIC_ASSERT(sizeof(FA_MEM_EXTENDED_PARAMETER)   == 16, mem_ext_param_16b);
 #define FA_MEM_NONPAGED_HUGE         0x00000010ULL
 
 // Materializes a 1 GiB (or final tail) placeholder slice at [slice_off, slice_off + slice_sz).
-// Tries: (1) 1 GiB Huge Pages via VirtualAlloc2(NONPAGED_HUGE),
-//        (2) 2 MiB Large Pages via VirtualAlloc2(MEM_LARGE_PAGES),
-//        (3) Regular MEM_RESERVE (for lazy 2 MiB 4 KiB-page demand commit).
+// Returns:  1 = materialized, 0 = carved slice failed (quarantine this slice),
+//          -1 = failed to split placeholder (quarantine remaining slices).
 static int materialize_placeholder_slice(uint8_t *base, size_t total_sz, size_t slice_off, size_t slice_sz) {
     uint8_t *cur = base + slice_off;
     if (slice_off + slice_sz < total_sz) {
         if (!VirtualFree(cur, slice_sz, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
-            return 0;
+            return -1;
         }
     }
 
-    size_t used_large = pool_huge_1g_bytes + pool_large_2m_bytes;
+    int tried_huge = 0;
+    size_t used_large = (size_t)fa_atomic_load_u64(&pool_huge_1g_bytes) +
+                        (size_t)fa_atomic_load_u64(&pool_large_2m_bytes);
     if (!pool_huge_1g_failed && slice_sz == (1ULL << 30) && used_large + slice_sz <= pool_large_budget) {
+        tried_huge = 1;
         FA_MEM_EXTENDED_PARAMETER ext_huge;
         ext_huge.TypeAndReserved = FA_MEM_EXT_PARAM_ATTR_FLAGS;
         ext_huge.ULong64         = FA_MEM_NONPAGED_HUGE;
-        void *v = pVirtualAlloc2(
+        void *v = TEST_FAIL_HUGE ? NULL : pVirtualAlloc2(
             NULL, cur, slice_sz,
             MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES | MEM_REPLACE_PLACEHOLDER,
             PAGE_READWRITE, &ext_huge, 1);
         if (v) {
             uint32_t c_start = (uint32_t)(slice_off >> COMMIT_CHUNK_SHIFT);
             uint32_t c_cnt   = (uint32_t)(slice_sz >> COMMIT_CHUNK_SHIFT);
-            for (uint32_t c = c_start; c < c_start + c_cnt; c++) {
-                commit_bm[c >> 6] |= (1ULL << (c & 63U));
-            }
-            pool_huge_1g_bytes   += slice_sz;
-            pool_large_bytes     += slice_sz;
-            pool_has_large_pages  = 1;
+            commit_bm_set_range(c_start, c_cnt);
+            fa_atomic_fetch_add_u64(&pool_huge_1g_bytes, slice_sz);
+            fa_atomic_fetch_add_u64(&pool_large_bytes, slice_sz);
+            fa_atomic_store_i32(&pool_has_large_pages, 1);
             return 1;
         }
         pool_huge_1g_failed = 1;
     }
 
     if (!pool_large_2m_failed && used_large + slice_sz <= pool_large_budget) {
-        void *v = pVirtualAlloc2(
+        tried_huge = 1;
+        void *v = TEST_FAIL_HUGE ? NULL : pVirtualAlloc2(
             NULL, cur, slice_sz,
             MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES | MEM_REPLACE_PLACEHOLDER,
             PAGE_READWRITE, NULL, 0);
         if (v) {
             uint32_t c_start = (uint32_t)(slice_off >> COMMIT_CHUNK_SHIFT);
             uint32_t c_cnt   = (uint32_t)(slice_sz >> COMMIT_CHUNK_SHIFT);
-            for (uint32_t c = c_start; c < c_start + c_cnt; c++) {
-                commit_bm[c >> 6] |= (1ULL << (c & 63U));
-            }
-            pool_large_2m_bytes  += slice_sz;
-            pool_large_bytes     += slice_sz;
-            pool_has_large_pages  = 1;
+            commit_bm_set_range(c_start, c_cnt);
+            fa_atomic_fetch_add_u64(&pool_large_2m_bytes, slice_sz);
+            fa_atomic_fetch_add_u64(&pool_large_bytes, slice_sz);
+            fa_atomic_store_i32(&pool_has_large_pages, 1);
             return 1;
         }
         // Fallback: split 1 GiB slice into 4 x 256 MiB sub-placeholders for 2 MiB large pages
@@ -959,79 +1201,131 @@ static int materialize_placeholder_slice(uint8_t *base, size_t total_sz, size_t 
                         return 0;
                     }
                 }
-                size_t cur_used = pool_huge_1g_bytes + pool_large_2m_bytes;
+                size_t cur_used = (size_t)fa_atomic_load_u64(&pool_huge_1g_bytes) +
+                                  (size_t)fa_atomic_load_u64(&pool_large_2m_bytes);
                 if (!pool_large_2m_failed && cur_used + sub_sz <= pool_large_budget) {
-                    void *sv = pVirtualAlloc2(
+                    tried_huge = 1;
+                    void *sv = TEST_FAIL_HUGE ? NULL : pVirtualAlloc2(
                         NULL, sub, sub_sz,
                         MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES | MEM_REPLACE_PLACEHOLDER,
                         PAGE_READWRITE, NULL, 0);
                     if (sv) {
                         uint32_t c_start = (uint32_t)(sub_off >> COMMIT_CHUNK_SHIFT);
                         uint32_t c_cnt   = (uint32_t)(sub_sz >> COMMIT_CHUNK_SHIFT);
-                        for (uint32_t c = c_start; c < c_start + c_cnt; c++) {
-                            commit_bm[c >> 6] |= (1ULL << (c & 63U));
-                        }
-                        pool_large_2m_bytes  += sub_sz;
-                        pool_large_bytes     += sub_sz;
-                        pool_has_large_pages  = 1;
+                        commit_bm_set_range(c_start, c_cnt);
+                        fa_atomic_fetch_add_u64(&pool_large_2m_bytes, sub_sz);
+                        fa_atomic_fetch_add_u64(&pool_large_bytes, sub_sz);
+                        fa_atomic_store_i32(&pool_has_large_pages, 1);
                         continue;
                     }
                     pool_large_2m_failed = 1;
                 }
-                if (!pVirtualAlloc2(NULL, sub, sub_sz, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0)) {
-                    return 0;
-                }
+                void *rv = (TEST_FAIL_RESTORE && tried_huge) ? NULL : pVirtualAlloc2(
+                    NULL, sub, sub_sz, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+                if (!rv) return 0;
             }
             return 1;
         }
         pool_large_2m_failed = 1;
     }
 
-    void *rv = pVirtualAlloc2(
+    void *rv = (TEST_FAIL_RESTORE && tried_huge) ? NULL : pVirtualAlloc2(
         NULL, cur, slice_sz,
         MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
         PAGE_READWRITE, NULL, 0);
     return (rv != NULL) ? 1 : 0;
 }
 
-// Must be called with pool_lock held: ensures [p .. p + npages - 1] are committed
-static int ensure_pages_committed(uint32_t p, uint32_t npages) {
-    if (pool_uses_placeholders) {
-        size_t end_byte = ((size_t)(p + npages) << PAGE_SHIFT);
-        size_t psz      = (size_t)pool_size;
-        while (pool_placeholder_off < end_byte && pool_placeholder_off < psz) {
-            size_t slice_sz = 1ULL << 30;
-            if (pool_placeholder_off + slice_sz > psz) {
-                slice_sz = psz - pool_placeholder_off;
-            }
-            if (!materialize_placeholder_slice(pool_base, psz, pool_placeholder_off, slice_sz)) {
-                return 0;
-            }
+// Must be called with huge_lock held
+static void materialize_placeholders_up_to(uint8_t *base, size_t psz, size_t end_byte) {
+    while (pool_placeholder_off < end_byte && pool_placeholder_off < psz) {
+        size_t slice_off = pool_placeholder_off;
+        size_t slice_sz = 1ULL << 30;
+        if (slice_off + slice_sz > psz) {
+            slice_sz = psz - slice_off;
+        }
+        uint32_t s = (uint32_t)(slice_off >> 30);
+        int rc = materialize_placeholder_slice(base, psz, slice_off, slice_sz);
+        if (rc == 1) {
+            fa_atomic_store_i32(&slice_state[s], 2);
             pool_placeholder_off += slice_sz;
+        } else if (rc == 0) {
+            fa_atomic_store_i32(&slice_state[s], 3);
+            pool_placeholder_off += slice_sz;
+        } else {
+            uint32_t max_s = (uint32_t)((psz + (1ULL << 30) - 1ULL) >> 30);
+            for (uint32_t qs = s; qs < max_s; qs++) {
+                fa_atomic_store_i32(&slice_state[qs], 3);
+            }
+            pool_placeholder_off = psz;
+            break;
         }
     }
+}
+
+// Ensures [p .. p + npages - 1] are backed and committed outside pool_lock so other
+// threads never stall on pool_lock while the kernel zeroes a 1 GiB / 2 MiB slice.
+static int ensure_pages_committed(uint32_t p, uint32_t npages) {
+    uint32_t s0 = p >> 14;
+    uint32_t s1 = (p + npages - 1U) >> 14;
     uint32_t c_start = p >> COMMIT_PAGES_SHIFT;
     uint32_t c_end   = (p + npages - 1U) >> COMMIT_PAGES_SHIFT;
+
+    int fast_ok = 1;
+    for (uint32_t s = s0; s <= s1; s++) {
+        int32_t st = fa_atomic_load_i32(&slice_state[s]);
+        if (st == 3) return 0;
+        if (st != 2) { fast_ok = 0; break; }
+    }
+    if (fast_ok) {
+        for (uint32_t c = c_start; c <= c_end; c++) {
+            uint64_t w = fa_atomic_load_u64(&commit_bm[c >> 6]);
+            if (FA_UNLIKELY(((w >> (c & 63U)) & 1ULL) == 0)) {
+                fast_ok = 0;
+                break;
+            }
+        }
+        if (fast_ok) return 1;
+    }
+
+    fa_lock(&huge_lock);
+    if (pool_uses_placeholders) {
+        size_t psz = (size_t)fa_atomic_load_u64(&pool_size);
+        materialize_placeholders_up_to(pool_base, psz, (size_t)(p + npages) << PAGE_SHIFT);
+    }
+    for (uint32_t s = s0; s <= s1; s++) {
+        if (fa_atomic_load_i32(&slice_state[s]) == 3) {
+            fa_unlock(&huge_lock);
+            return 0;
+        }
+    }
+    size_t psz = (size_t)fa_atomic_load_u64(&pool_size);
     for (uint32_t c = c_start; c <= c_end; c++) {
         uint32_t cw = c >> 6;
         uint64_t cb = 1ULL << (c & 63U);
-        if (FA_UNLIKELY((commit_bm[cw] & cb) == 0)) {
+        uint64_t w = fa_atomic_load_u64(&commit_bm[cw]);
+        if (FA_UNLIKELY((w & cb) == 0)) {
             uint8_t *addr = pool_base + ((size_t)c << COMMIT_CHUNK_SHIFT);
-            size_t   rem  = (size_t)pool_size - ((size_t)c << COMMIT_CHUNK_SHIFT);
+            size_t   rem  = psz - ((size_t)c << COMMIT_CHUNK_SHIFT);
             size_t   csz  = (rem < COMMIT_CHUNK_BYTES) ? rem : COMMIT_CHUNK_BYTES;
             if (!VirtualAlloc(addr, csz, MEM_COMMIT, PAGE_READWRITE)) {
+                fa_unlock(&huge_lock);
                 return 0;
             }
-            commit_bm[cw] |= cb;
-            pool_4k_commit_bytes += csz;
+            fa_atomic_store_u64(&commit_bm[cw], w | cb);
+            fa_atomic_fetch_add_u64(&pool_4k_commit_bytes, csz);
         }
     }
+    fa_unlock(&huge_lock);
     return 1;
 }
 
-static int32_t pool_alloc_pages(uint32_t npages) {
-    if (pool_total_pages == 0) return -1;
-    spin_lock(&pool_lock);
+static int32_t pool_alloc_pages(uint32_t npages, int *is_fresh) {
+    if (npages == 0 || npages > pool_total_pages) return -1;
+    uint32_t alloc_p = 0;
+    int fresh = 0;
+
+    fa_lock(&pool_lock);
 
     if (npages == 1U) {
         uint32_t l1_cnt = (pool_total_pages + 4095U) >> 12;
@@ -1042,24 +1336,24 @@ static int32_t pool_alloc_pages(uint32_t npages) {
             uint32_t b = fa_ctz64(page_bm_l2[w]);
             uint32_t p = (w << 6) + b;
             if (p >= pool_total_pages) break;
-            if (!ensure_pages_committed(p, 1U)) {
-                spin_unlock(&pool_lock);
-                return -1;
-            }
+            uint32_t prev_hw = pool_high_water;
             page_bm_clear_free(p);
-            if (p + 1U > pool_high_water) pool_high_water = p + 1U;
-            pool_live_pages += 1U;
-            if (pool_live_pages > pool_peak_pages) pool_peak_pages = pool_live_pages;
-            spin_unlock(&pool_lock);
-            return (int32_t)p;
+            if (p + 1U > prev_hw) fa_atomic_store_u32(&pool_high_water, p + 1U);
+            uint32_t lp = pool_live_pages + 1U;
+            fa_atomic_store_u32(&pool_live_pages, lp);
+            if (lp > pool_peak_pages) fa_atomic_store_u32(&pool_peak_pages, lp);
+            alloc_p = p;
+            fresh = (p >= prev_hw);
+            fa_unlock(&pool_lock);
+            goto got_pages;
         }
-        spin_unlock(&pool_lock);
+        fa_unlock(&pool_lock);
         return -1;
     }
 
     uint32_t limit = pool_total_pages;
     uint32_t p = 0;
-    while (p + npages <= limit) {
+    while (p <= limit - npages) {
         uint32_t g = p >> 12;
         if (page_bm_l1[g] == 0) {
             p = (g + 1U) << 12;
@@ -1072,47 +1366,93 @@ static int32_t pool_alloc_pages(uint32_t npages) {
             continue;
         }
         p += fa_ctz64(word);
-        if (p + npages > limit) break;
+        if (p > limit - npages) break;
 
-        uint32_t ok = 1;
-        for (uint32_t k = 1; k < npages; k++) {
-            if (!page_bm_is_free(p + k)) {
-                p = p + k + 1U;
+        uint32_t rem = npages;
+        uint32_t cur = p;
+        int ok = 1;
+        while (rem > 0) {
+            uint32_t cw = cur >> 6;
+            uint32_t cb = cur & 63U;
+            uint32_t need = 64U - cb;
+            if (need > rem) need = rem;
+            uint64_t shifted = page_bm_l2[cw] >> cb;
+            uint64_t mask = (need == 64U) ? ~0ULL : ((1ULL << need) - 1ULL);
+            if ((shifted & mask) != mask) {
+                uint32_t fail_off = fa_ctz64(~shifted);
+                p = cur + fail_off + 1U;
                 ok = 0;
                 break;
             }
+            cur += need;
+            rem -= need;
         }
         if (ok) {
-            if (!ensure_pages_committed(p, npages)) {
-                spin_unlock(&pool_lock);
-                return -1;
-            }
-            for (uint32_t k = 0; k < npages; k++) {
-                page_bm_clear_free(p + k);
-            }
-            if (p + npages > pool_high_water) pool_high_water = p + npages;
-            pool_live_pages += npages;
-            if (pool_live_pages > pool_peak_pages) pool_peak_pages = pool_live_pages;
-            spin_unlock(&pool_lock);
-            return (int32_t)p;
+            uint32_t prev_hw = pool_high_water;
+            page_bm_clear_range(p, npages);
+            if (p + npages > prev_hw) fa_atomic_store_u32(&pool_high_water, p + npages);
+            uint32_t lp = pool_live_pages + npages;
+            fa_atomic_store_u32(&pool_live_pages, lp);
+            if (lp > pool_peak_pages) fa_atomic_store_u32(&pool_peak_pages, lp);
+            alloc_p = p;
+            fresh = (p >= prev_hw);
+            fa_unlock(&pool_lock);
+            goto got_pages;
         }
     }
 
-    spin_unlock(&pool_lock);
+    fa_unlock(&pool_lock);
     return -1;
+
+got_pages:
+    if (FA_UNLIKELY(!ensure_pages_committed(alloc_p, npages))) {
+        uint32_t s0 = alloc_p >> 14;
+        uint32_t s1 = (alloc_p + npages - 1U) >> 14;
+        fa_lock(&pool_lock);
+        for (uint32_t s = s0; s <= s1; s++) {
+            uint32_t sb = s << 14;
+            uint32_t se = sb + (1U << 14);
+            if (se > pool_total_pages) se = pool_total_pages;
+            if (fa_atomic_load_i32(&slice_state[s]) == 3) {
+                if (se > sb) page_bm_clear_range(sb, se - sb);
+            } else {
+                uint32_t rb = (alloc_p > sb) ? alloc_p : sb;
+                uint32_t re = (alloc_p + npages < se) ? (alloc_p + npages) : se;
+                if (re > rb) page_bm_set_range(rb, re - rb);
+            }
+        }
+        if (pool_live_pages >= npages) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - npages);
+        fa_unlock(&pool_lock);
+        return -1;
+    }
+    if (is_fresh) *is_fresh = fresh;
+    return (int32_t)alloc_p;
 }
 
-static void pool_free_pages(uint32_t start_page, uint32_t npages, int clear_bm) {
-    spin_lock(&pool_lock);
-    if (clear_bm) {
-        page_metas[start_page].bm = NULL;
-    }
+static void pool_free_pages(uint32_t start_page, uint32_t npages) {
+    fa_lock(&pool_lock);
     for (uint32_t k = 0; k < npages; k++) {
-        page_metas[start_page + k].kind = KIND_FREE;
-        page_bm_set_free(start_page + k);
+        fa_atomic_store_u8(&page_metas[start_page + k].kind, KIND_FREE);
     }
-    if (pool_live_pages >= npages) pool_live_pages -= npages;
-    spin_unlock(&pool_lock);
+    page_bm_set_range(start_page, npages);
+    if (pool_live_pages >= npages) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - npages);
+    fa_unlock(&pool_lock);
+}
+
+static void pool_free_large(uint32_t head) {
+    fa_lock(&pool_lock);
+    PageMeta *pm = &page_metas[head];
+    if (FA_UNLIKELY(pm->kind != KIND_LARGE_HEAD)) {
+        fa_unlock(&pool_lock);
+        abort();
+    }
+    uint32_t npages = pm->free_count;
+    for (uint32_t k = 0; k < npages; k++) {
+        fa_atomic_store_u8(&page_metas[head + k].kind, KIND_FREE);
+    }
+    page_bm_set_range(head, npages);
+    if (pool_live_pages >= npages) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - npages);
+    fa_unlock(&pool_lock);
 }
 
 // ============================================================================
@@ -1120,14 +1460,20 @@ static void pool_free_pages(uint32_t start_page, uint32_t npages, int clear_bm) 
 // ============================================================================
 FA_INLINE void arena_heap_push(Arena *a, uint32_t pidx) {
     if (a->avail_len >= a->avail_cap) {
-        uint32_t ncap = (a->avail_cap == 0) ? 16U : (a->avail_cap << 1);
-        uint32_t *nh = (uint32_t *)meta_alloc((size_t)ncap * sizeof(uint32_t));
+        uint32_t old_cap = a->avail_cap;
+        uint32_t *old_heap = a->avail_heap;
+        uint32_t ncap = (old_cap == 0) ? 16U : (old_cap << 1);
+        size_t got_bytes = 0;
+        uint32_t *nh = (uint32_t *)meta_alloc((size_t)ncap * sizeof(uint32_t), &got_bytes);
         if (!nh) return;
         if (a->avail_len > 0) {
-            memcpy(nh, a->avail_heap, (size_t)a->avail_len * sizeof(uint32_t));
+            memcpy(nh, old_heap, (size_t)a->avail_len * sizeof(uint32_t));
         }
         a->avail_heap = nh;
-        a->avail_cap = ncap;
+        a->avail_cap = (uint32_t)(got_bytes / sizeof(uint32_t));
+        if (old_heap) {
+            meta_free(old_heap, (size_t)old_cap * sizeof(uint32_t));
+        }
     }
     uint32_t i = a->avail_len++;
     while (i > 0) {
@@ -1211,17 +1557,12 @@ static int is_target_process(void) {
     if (env_flag("FA_FORCE_INIT", 0)) return 1;
     char path[MAX_PATH];
     DWORD len = GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return 1;
+    if (len == 0 || len >= MAX_PATH) return 0;
     const char *base = path;
     for (DWORD i = 0; i < len; i++) {
         if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
     }
-    if (streq_ci(base, "cmd.exe") || streq_ci(base, "powershell.exe") ||
-        streq_ci(base, "pwsh.exe") || streq_ci(base, "conhost.exe") ||
-        streq_ci(base, "rundll32.exe")) {
-        return 0;
-    }
-    return 1;
+    return starts_with_ci(base, "factorio");
 }
 
 static void init_arena(uint16_t aid, uint8_t bclass, uint32_t slot_size,
@@ -1235,70 +1576,130 @@ static void init_arena(uint16_t aid, uint8_t bclass, uint32_t slot_size,
     a->avail_cap      = 0;
     a->live_pages     = 0;
     a->peak_pages     = 0;
-    a->slabs_minted   = 0;
-    a->color_seq      = (uint32_t)aid * 17U;
+    a->cur_pidx       = 0xFFFFFFFFU;
+    a->cur_slot       = 0;
     a->caller_pc      = pc;
+    a->color_seq      = (uint16_t)(aid * 17U);
+    a->slabs_minted   = 0;
     a->base_class     = bclass;
     a->min_slab_pages = (slot_size <= 1024U) ? 1U : (uint8_t)MED_SLAB_PAGES;
     a->is_nursery     = is_nursery;
+    a->no_color       = 0;
 }
 
-static void arena_free_direct(void *p);
+static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageMeta *pm);
+
+static WtlsCache *wtls_alloc_cache(void) {
+    fa_lock(&meta_lock);
+    WtlsCache *c = wtls_free_list;
+    if (c) {
+        wtls_free_list = c->next_free;
+        fa_unlock(&meta_lock);
+        c->next_free = NULL;
+        return c;
+    }
+    size_t csz = (sizeof(WtlsCache) + 63ULL) & ~63ULL;
+    if (meta_lp_pool && meta_lp_bump + csz <= META_LP_BYTES) {
+        c = (WtlsCache *)(meta_lp_pool + meta_lp_bump);
+        fa_atomic_store_u64(&meta_lp_bump, meta_lp_bump + csz);
+        fa_unlock(&meta_lock);
+        memset(c, 0, sizeof(WtlsCache));
+        return c;
+    }
+    if (meta_pool && meta_bump + csz <= META_POOL_BYTES) {
+        if (meta_bump + csz > meta_committed) {
+            size_t need = ((meta_bump + csz) + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+            if (need > META_POOL_BYTES) need = META_POOL_BYTES;
+            if (!VirtualAlloc(meta_pool + meta_committed, need - meta_committed, MEM_COMMIT, PAGE_READWRITE)) {
+                fa_unlock(&meta_lock);
+                return NULL;
+            }
+            meta_committed = need;
+        }
+        c = (WtlsCache *)(meta_pool + meta_bump);
+        fa_atomic_store_u64(&meta_bump, meta_bump + csz);
+        fa_unlock(&meta_lock);
+        memset(c, 0, sizeof(WtlsCache));
+        return c;
+    }
+    fa_unlock(&meta_lock);
+    return (WtlsCache *)VirtualAlloc(NULL, csz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+static void wtls_return_cache(WtlsCache *c) {
+    if (!c) return;
+    fa_lock(&meta_lock);
+    c->next_free = wtls_free_list;
+    wtls_free_list = c;
+    fa_unlock(&meta_lock);
+}
 
 static void wtls_flush_thread(WtlsCache *c) {
-    if (!c) return;
-    tls_wtls_ptr = NULL;
+    if (!c || c == WTLS_EXITED) return;
+    tls_wtls_ptr = WTLS_EXITED;
+    uintptr_t pbase = (uintptr_t)pool_base;
     for (int i = 0; i < WTLS_BUCKETS; i++) {
         uint16_t cnt = c->b[i].count;
         c->b[i].count = 0;
         for (uint16_t j = 0; j < cnt; j++) {
-            arena_free_direct(c->b[i].ptrs[j]);
+            void *p = c->b[i].ptrs[j];
+            uintptr_t off = (uintptr_t)p - pbase;
+            uint32_t pidx = (uint32_t)(off >> PAGE_SHIFT);
+            uint32_t head = page_metas[pidx].head_page;
+            arena_free_direct(off, pidx, head, &page_metas[head]);
         }
     }
+    wtls_return_cache(c);
 }
 
 static WtlsCache *wtls_get_or_init(void) {
     WtlsCache *c = tls_wtls_ptr;
-    if (FA_LIKELY(c != NULL)) return c;
-    c = (WtlsCache *)meta_alloc(sizeof(WtlsCache));
+    if (FA_LIKELY((uintptr_t)c > 1ULL)) return c;
+    if (c == WTLS_EXITED) return NULL;
+    c = wtls_alloc_cache();
     if (!c) return NULL;
-    memset(c, 0, sizeof(WtlsCache));
     tls_wtls_ptr = c;
     return c;
 }
 
-static uint8_t *alloc_unified_pool(int target_proc, int has_lock_priv, size_t *out_mapped_sz) {
+static uint8_t *alloc_unified_pool(int target_proc, int has_lock_priv, size_t test_pool_bytes, size_t *out_mapped_sz) {
     *out_mapped_sz = 0;
     if (!target_proc) {
-        size_t sz = 256ULL << 20;
-        uint8_t *p = (uint8_t *)VirtualAlloc(NULL, sz, MEM_RESERVE, PAGE_READWRITE);
-        if (p) *out_mapped_sz = sz;
-        return p;
+        if (test_pool_bytes > 0) {
+            uint8_t *p = (uint8_t *)VirtualAlloc(NULL, test_pool_bytes, MEM_RESERVE, PAGE_READWRITE);
+            if (p) *out_mapped_sz = test_pool_bytes;
+            return p;
+        }
+        static const size_t try_non_target[] = { 4ULL << 30, 1ULL << 30, 256ULL << 20, 64ULL << 20 };
+        for (size_t i = 0; i < sizeof(try_non_target) / sizeof(try_non_target[0]); i++) {
+            uint8_t *p = (uint8_t *)VirtualAlloc(NULL, try_non_target[i], MEM_RESERVE, PAGE_READWRITE);
+            if (p) {
+                *out_mapped_sz = try_non_target[i];
+                return p;
+            }
+        }
+        return NULL;
     }
 
-    size_t total_sz = (size_t)MAX_POOL_GB << 30; // 24 GiB
     size_t want_large = 0;
     SIZE_T lp_min = GetLargePageMinimum();
 
     if (cfg_pool_gb >= 0 && lp_min > 0 && has_lock_priv) {
         if (cfg_pool_gb > 0) {
             want_large = (size_t)cfg_pool_gb << 30;
-            if (want_large > total_sz) want_large = total_sz;
+            if (want_large > ((size_t)MAX_POOL_GB << 30)) want_large = (size_t)MAX_POOL_GB << 30;
         } else {
             want_large = auto_target_large_bytes();
         }
         want_large &= ~(lp_min - 1ULL);
     }
 
-    // Resolve Win10 1803+ placeholder API (already loaded in kernelbase.dll — safe in DllMain)
-    HMODULE hkb = GetModuleHandleA("kernelbase.dll");
-    if (hkb) {
-        pVirtualAlloc2  = (PFN_VirtualAlloc2)(uintptr_t)GetProcAddress(hkb, "VirtualAlloc2");
-    }
-
-    // Path 1: Contiguous 24 GiB placeholder window (aligned to 1 GiB) fronted by
+    // Path 1: Contiguous placeholder window (up to 128 GiB, aligned to 1 GiB) fronted by
     //         1 GiB Huge Pages (MEM_EXTENDED_PARAMETER_NONPAGED_HUGE), stepping down
     //         to 2 MiB Large Pages and lazy 4 KiB demand-commit overflow on demand.
+    static const uint64_t try_gb[] = { MAX_POOL_GB, 64ULL, 32ULL, 16ULL, 8ULL, 4ULL, 1ULL };
+    size_t ntry = test_pool_bytes ? 1 : (sizeof(try_gb) / sizeof(try_gb[0]));
+
     if (want_large > 0 && pVirtualAlloc2) {
         FA_MEM_ADDRESS_REQUIREMENTS req;
         req.LowestStartingAddress = NULL;
@@ -1309,51 +1710,40 @@ static uint8_t *alloc_unified_pool(int target_proc, int has_lock_priv, size_t *o
         ext.TypeAndReserved = FA_MEM_EXT_PARAM_ADDR_REQ;
         ext.Pointer         = &req;
 
-        uint8_t *base = (uint8_t *)pVirtualAlloc2(
-            NULL, NULL, total_sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &ext, 1);
-        if (!base && req.Alignment > lp_min) {
-            req.Alignment = lp_min;
-            base = (uint8_t *)pVirtualAlloc2(
+        for (size_t i = 0; i < ntry; i++) {
+            size_t total_sz = test_pool_bytes ? test_pool_bytes : ((size_t)try_gb[i] << 30);
+            uint8_t *base = (uint8_t *)pVirtualAlloc2(
                 NULL, NULL, total_sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &ext, 1);
-        }
-
-        if (base) {
-            pool_large_budget      = want_large;
-            pool_uses_placeholders = 1;
-            pool_placeholder_off   = 0;
-
-            if (!cfg_lazy) {
-                while (pool_placeholder_off < want_large && pool_placeholder_off < total_sz) {
-                    size_t slice_sz = 1ULL << 30;
-                    if (pool_placeholder_off + slice_sz > total_sz) {
-                        slice_sz = total_sz - pool_placeholder_off;
-                    }
-                    if (!materialize_placeholder_slice(base, total_sz, pool_placeholder_off, slice_sz)) {
-                        break;
-                    }
-                    pool_placeholder_off += slice_sz;
-                }
+            if (!base && req.Alignment > lp_min) {
+                req.Alignment = lp_min;
+                base = (uint8_t *)pVirtualAlloc2(
+                    NULL, NULL, total_sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &ext, 1);
             }
-
-            *out_mapped_sz = total_sz;
-            return base;
+            if (base) {
+                if (want_large > total_sz) want_large = total_sz & ~(lp_min - 1ULL);
+                pool_large_budget      = want_large;
+                pool_uses_placeholders = 1;
+                pool_placeholder_off   = 0;
+                *out_mapped_sz         = total_sz;
+                return base;
+            }
         }
     }
 
     // Path 2: Single contiguous VirtualAlloc(MEM_LARGE_PAGES) descending fallback (older Windows)
-    if (want_large > 0) {
-        for (size_t sz = want_large; sz >= (1ULL << 30); sz -= (512ULL << 20)) {
+    if (want_large > 0 && !TEST_FAIL_HUGE) {
+        size_t max_lp = test_pool_bytes ? test_pool_bytes : want_large;
+        if (want_large < max_lp) max_lp = want_large;
+        for (size_t sz = max_lp; sz >= (1ULL << 30); sz -= (512ULL << 20)) {
             sz &= ~(lp_min - 1ULL);
             uint8_t *p = (uint8_t *)VirtualAlloc(
                 NULL, sz, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
             if (p) {
                 uint32_t committed_chunks = (uint32_t)(sz >> COMMIT_CHUNK_SHIFT);
-                for (uint32_t c = 0; c < committed_chunks; c++) {
-                    commit_bm[c >> 6] |= (1ULL << (c & 63U));
-                }
-                pool_large_bytes     = sz;
-                pool_large_2m_bytes  = sz;
-                pool_has_large_pages = 1;
+                commit_bm_set_range(0, committed_chunks);
+                fa_atomic_store_u64(&pool_large_bytes, sz);
+                fa_atomic_store_u64(&pool_large_2m_bytes, sz);
+                fa_atomic_store_i32(&pool_has_large_pages, 1);
                 *out_mapped_sz = sz;
                 return p;
             }
@@ -1361,13 +1751,65 @@ static uint8_t *alloc_unified_pool(int target_proc, int has_lock_priv, size_t *o
         }
     }
 
-    // Path 3: Pure 24 GiB demand-committed MEM_RESERVE fallback (no SeLockMemoryPrivilege)
-    uint8_t *p = (uint8_t *)VirtualAlloc(NULL, total_sz, MEM_RESERVE, PAGE_READWRITE);
-    if (p) {
-        *out_mapped_sz = total_sz;
-        return p;
+    // Path 3: Pure demand-committed MEM_RESERVE fallback (descending up to 128 GiB)
+    for (size_t i = 0; i < ntry; i++) {
+        size_t total_sz = test_pool_bytes ? test_pool_bytes : ((size_t)try_gb[i] << 30);
+        uint8_t *p = (uint8_t *)VirtualAlloc(NULL, total_sz, MEM_RESERVE, PAGE_READWRITE);
+        if (p) {
+            *out_mapped_sz = total_sz;
+            return p;
+        }
     }
     return NULL;
+}
+
+static PageMeta *alloc_page_metas(size_t mapped_sz, int has_lock_priv, size_t large_budget) {
+    if (mapped_sz == 0) return NULL;
+    size_t pm_bytes = (mapped_sz >> PAGE_SHIFT) * sizeof(PageMeta);
+    if (pm_bytes < 4096ULL) pm_bytes = 4096ULL;
+    SIZE_T lp_min = GetLargePageMinimum();
+
+    if (has_lock_priv && lp_min > 0 && !TEST_FAIL_HUGE) {
+        size_t budget_pm = (large_budget >> PAGE_SHIFT) * sizeof(PageMeta);
+        size_t lp_front = (budget_pm > (16ULL << 20)) ? budget_pm : (16ULL << 20);
+        lp_front = (lp_front + lp_min - 1ULL) & ~(lp_min - 1ULL);
+        size_t pm_lp_round = (pm_bytes + lp_min - 1ULL) & ~(lp_min - 1ULL);
+        if (lp_front >= pm_lp_round) {
+            PageMeta *pm = (PageMeta *)VirtualAlloc(
+                NULL, pm_lp_round, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+            if (pm) return pm;
+        } else if (pVirtualAlloc2 && pm_bytes > lp_front) {
+            size_t tail_bytes = ((pm_bytes - lp_front) + 4095ULL) & ~4095ULL;
+            size_t total_pm = lp_front + tail_bytes;
+            FA_MEM_ADDRESS_REQUIREMENTS req;
+            req.LowestStartingAddress = NULL;
+            req.HighestEndingAddress  = NULL;
+            req.Alignment             = lp_min;
+            FA_MEM_EXTENDED_PARAMETER ext;
+            ext.TypeAndReserved = FA_MEM_EXT_PARAM_ADDR_REQ;
+            ext.Pointer         = &req;
+            uint8_t *base = (uint8_t *)pVirtualAlloc2(
+                NULL, NULL, total_pm, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &ext, 1);
+            if (base) {
+                if (VirtualFree(base, lp_front, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                    void *p1 = pVirtualAlloc2(
+                        NULL, base, lp_front,
+                        MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES | MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE, NULL, 0);
+                    void *p2 = pVirtualAlloc2(
+                        NULL, base + lp_front, tail_bytes,
+                        MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE, NULL, 0);
+                    if (p1 && p2) return (PageMeta *)base;
+                    VirtualFree(base, 0, MEM_RELEASE);
+                    VirtualFree(base + lp_front, 0, MEM_RELEASE);
+                } else {
+                    VirtualFree(base, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+    return (PageMeta *)VirtualAlloc(NULL, pm_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
 static void ensure_init(void) {
@@ -1375,6 +1817,16 @@ static void ensure_init(void) {
     if (fa_atomic_cas_i32(&init_state, 0, 1)) {
         tls_is_main  = 1;
         process_heap = GetProcessHeap();
+
+        HMODULE hnt = GetModuleHandleA("ntdll.dll");
+        if (hnt) {
+            pRtlWaitOnAddress     = (PFN_RtlWaitOnAddress)(uintptr_t)GetProcAddress(hnt, "RtlWaitOnAddress");
+            pRtlWakeAddressSingle = (PFN_RtlWakeAddressSingle)(uintptr_t)GetProcAddress(hnt, "RtlWakeAddressSingle");
+        }
+        HMODULE hkb = GetModuleHandleA("kernelbase.dll");
+        if (hkb) {
+            pVirtualAlloc2 = (PFN_VirtualAlloc2)(uintptr_t)GetProcAddress(hkb, "VirtualAlloc2");
+        }
 
         HMODULE hExe = GetModuleHandleA(NULL);
         if (hExe) {
@@ -1406,8 +1858,9 @@ static void ensure_init(void) {
         cfg_even_color   = env_flag("FA_EVEN_COLOR",   1);
         cfg_a48          = env_flag("FA_A48",          0);
         cfg_a600         = env_flag("FA_A600",         1);
-        cfg_allow_8b     = env_flag("FA_ALLOW_8B",     1);
+        cfg_allow_8b     = env_flag("FA_ALLOW_8B",     0);
         cfg_tight_big    = env_flag("FA_TIGHT",        0);
+        cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
 
         if (cfg_pc_shift < 0) cfg_pc_shift = 0;
@@ -1416,38 +1869,67 @@ static void ensure_init(void) {
         if (cfg_color_kb > 60) cfg_color_kb = 60;
         if (cfg_pool_gb > (int)MAX_POOL_GB) cfg_pool_gb = (int)MAX_POOL_GB;
 
+        size_t test_pool_bytes = 0;
+#ifdef FA_TESTING
+        test_fail_huge = env_flag("FA_TEST_FAIL_HUGE", 0);
+        int test_pool_mb = env_flag("FA_TEST_POOL_MB", 0);
+        if (test_pool_mb > (int)(MAX_POOL_GB << 10)) test_pool_mb = (int)(MAX_POOL_GB << 10);
+        if (test_pool_mb > 0) test_pool_bytes = (size_t)test_pool_mb << 20;
+#endif
+
         int has_lock_priv = (target_proc && cfg_pool_gb >= 0) ? enable_lock_memory_privilege() : 0;
 
         meta_pool  = (uint8_t *)VirtualAlloc(NULL, META_POOL_BYTES, MEM_RESERVE, PAGE_READWRITE);
-        if (has_lock_priv) {
+        if (has_lock_priv && !TEST_FAIL_HUGE) {
             meta_lp_pool = (uint8_t *)VirtualAlloc(NULL, META_LP_BYTES,
                                                    MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
-            page_metas   = (PageMeta *)VirtualAlloc(NULL, MAX_PAGES * sizeof(PageMeta),
-                                                    MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
             pc_table     = (PcSite *)VirtualAlloc(NULL, PC_TABLE_SIZE * sizeof(PcSite),
                                                   MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
-        }
-        if (!page_metas) {
-            page_metas = (PageMeta *)VirtualAlloc(NULL, MAX_PAGES * sizeof(PageMeta),
-                                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         }
         if (!pc_table) {
             pc_table   = (PcSite *)VirtualAlloc(NULL, PC_TABLE_SIZE * sizeof(PcSite),
                                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         }
-
-        size_t mapped_sz = 0;
-        uint8_t *base = NULL;
-        if (page_metas) {
-            base = alloc_unified_pool(target_proc, has_lock_priv, &mapped_sz);
-        }
         if (!pc_table) {
             cfg_promote = 0;
         }
 
+        size_t mapped_sz = 0;
+        uint8_t *base = alloc_unified_pool(target_proc, has_lock_priv, test_pool_bytes, &mapped_sz);
+        if (base) {
+            page_metas = alloc_page_metas(mapped_sz, has_lock_priv, pool_large_budget);
+            if (!page_metas) {
+                VirtualFree(base, 0, MEM_RELEASE);
+                base = NULL;
+                mapped_sz = 0;
+                pool_uses_placeholders = 0;
+            }
+        }
+
+        uint32_t mapped_slices = (uint32_t)((mapped_sz + (1ULL << 30) - 1ULL) >> 30);
+        for (uint32_t s = 0; s < MAX_POOL_GB; s++) {
+            int32_t st = (pool_uses_placeholders && s < mapped_slices) ? 0 : 2;
+            fa_atomic_store_i32(&slice_state[s], st);
+        }
+        for (uint32_t i = 0; i < 9; i++) {
+            fa_atomic_store_u16(&aligned_arena_id[i], 0xFFFFU);
+        }
+
         pool_total_pages = (uint32_t)(mapped_sz >> PAGE_SHIFT);
-        for (uint32_t p = 0; p < pool_total_pages; p++) {
-            page_bm_set_free(p);
+        page_bm_set_range(0, pool_total_pages);
+
+        if (base && !cfg_lazy && pool_uses_placeholders && pool_large_budget > 0) {
+            fa_lock(&huge_lock);
+            materialize_placeholders_up_to(base, mapped_sz, pool_large_budget);
+            fa_unlock(&huge_lock);
+            for (uint32_t s = 0; s < mapped_slices; s++) {
+                if (fa_atomic_load_i32(&slice_state[s]) == 3) {
+                    uint32_t sb = s << 14;
+                    uint32_t se = sb + (1U << 14);
+                    if (se > pool_total_pages) se = pool_total_pages;
+                    if (se > sb) page_bm_clear_range(sb, se - sb);
+                }
+            }
         }
 
         // Exact same tuned size-class table as Linux factorio_alloc.c
@@ -1510,7 +1992,7 @@ static void ensure_init(void) {
             nursery_arena[c] = (uint16_t)c;
             init_arena((uint16_t)c, (uint8_t)c, class_slots[c], 0, 1);
         }
-        next_arena = (uint16_t)num_classes;
+        fa_atomic_store_u16(&next_arena, (uint16_t)num_classes);
 
         uint32_t cur_c = (class_8b == 0) ? 1U : 0U;
         size_lut[0] = (uint8_t)cur_c;
@@ -1525,6 +2007,11 @@ static void ensure_init(void) {
         pool_base = base;
         fa_atomic_store_u64(&pool_size, (uint64_t)mapped_sz);
         fa_atomic_store_i32(&init_state, 2);
+
+        int cfg_inherit_stats = env_flag("FA_INHERIT_STATS", 0);
+        if (target_proc && cfg_stats && !cfg_inherit_stats) {
+            SetEnvironmentVariableA("FA_STATS", NULL);
+        }
     } else {
         while (fa_atomic_load_i32(&init_state) != 2) {
             FA_PAUSE();
@@ -1534,40 +2021,52 @@ static void ensure_init(void) {
 
 static void on_exit_stats(int is_process_exit) {
     // Only flush TLS magazine on explicit FreeLibrary; during ExitProcess (lpvReserved != NULL),
-    // Windows may have forcefully terminated worker threads mid-spinlock.
-    if (!is_process_exit && tls_wtls_ptr) wtls_flush_thread(tls_wtls_ptr);
+    // Windows may have forcefully terminated worker threads mid-lock.
+    if (!is_process_exit && (uintptr_t)tls_wtls_ptr > 1ULL) {
+        wtls_flush_thread(tls_wtls_ptr);
+    }
     if (!cfg_stats) return;
+
+    uint64_t h1g = fa_atomic_load_u64(&pool_huge_1g_bytes);
+    uint64_t l2m = fa_atomic_load_u64(&pool_large_2m_bytes);
+    uint64_t c4k = fa_atomic_load_u64(&pool_4k_commit_bytes);
+    uint64_t psz = fa_atomic_load_u64(&pool_size);
+    uint32_t ppeak = fa_atomic_load_u32(&pool_peak_pages);
+    uint32_t phw = fa_atomic_load_u32(&pool_high_water);
+    uint64_t mlpb = fa_atomic_load_u64(&meta_lp_bump);
+    uint64_t mb = fa_atomic_load_u64(&meta_bump);
+    uint16_t na = fa_atomic_load_u16(&next_arena);
 
     char buf[2560];
     int pos = snprintf(buf, sizeof(buf),
         "\n[FA-WIN] 1GiB HugePages: %.2f GiB | 2MiB LargePages: %.2f GiB | 4KiB committed: %.2f GiB / %.1f GiB virtual\n"
         "[FA-WIN] peak-live: %.1f MiB | high-water: %.1f MiB | meta: %.1f MiB | arenas: %u/%u | wrap-misses: %u | "
-        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d\n",
-        (double)pool_huge_1g_bytes / (1024.0 * 1024.0 * 1024.0),
-        (double)pool_large_2m_bytes / (1024.0 * 1024.0 * 1024.0),
-        (double)pool_4k_commit_bytes / (1024.0 * 1024.0 * 1024.0),
-        (double)(size_t)pool_size / (1024.0 * 1024.0 * 1024.0),
-        (double)pool_peak_pages * 0.0625,
-        (double)pool_high_water * 0.0625,
-        (double)(meta_lp_bump + meta_bump) / (1024.0 * 1024.0),
-        (unsigned)next_arena, (unsigned)MAX_ARENAS,
+        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d\n",
+        (double)h1g / (1024.0 * 1024.0 * 1024.0),
+        (double)l2m / (1024.0 * 1024.0 * 1024.0),
+        (double)c4k / (1024.0 * 1024.0 * 1024.0),
+        (double)psz / (1024.0 * 1024.0 * 1024.0),
+        (double)ppeak * 0.0625,
+        (double)phw * 0.0625,
+        (double)(mlpb + mb) / (1024.0 * 1024.0),
+        (unsigned)na, (unsigned)MAX_ARENAS,
         (unsigned)fa_atomic_load_u32(&stat_wrap_misses),
         cfg_lazy, cfg_align64, cfg_odd64, cfg_pc_shift, cfg_color_kb,
-        cfg_even_color, cfg_recycle_hyst, cfg_wtls);
+        cfg_even_color, cfg_recycle_hyst, cfg_wtls, cfg_next_fit);
 
     uint16_t top[15];
     int top_n = 0;
-    for (uint16_t a = 0; a < next_arena; a++) {
-        uint32_t pk_pages = arenas[a].peak_pages;
+    for (uint16_t a = 0; a < na; a++) {
+        uint32_t pk_pages = fa_atomic_load_u32(&arenas[a].peak_pages);
         if (pk_pages == 0) continue;
         int ins;
         if (top_n == 15) {
-            if (pk_pages <= arenas[top[14]].peak_pages) continue;
+            if (pk_pages <= fa_atomic_load_u32(&arenas[top[14]].peak_pages)) continue;
             ins = 14;
         } else {
             ins = top_n++;
         }
-        while (ins > 0 && pk_pages > arenas[top[ins - 1]].peak_pages) {
+        while (ins > 0 && pk_pages > fa_atomic_load_u32(&arenas[top[ins - 1]].peak_pages)) {
             top[ins] = top[ins - 1];
             ins--;
         }
@@ -1575,8 +2074,8 @@ static void on_exit_stats(int is_process_exit) {
     }
     for (int i = 0; i < top_n && pos > 0 && pos < (int)sizeof(buf) - 120; i++) {
         Arena *a = &arenas[top[i]];
-        double pk_mib   = (double)a->peak_pages * 0.0625;
-        double live_mib = (double)a->live_pages * 0.0625;
+        double pk_mib   = (double)fa_atomic_load_u32(&a->peak_pages) * 0.0625;
+        double live_mib = (double)fa_atomic_load_u32(&a->live_pages) * 0.0625;
         uint64_t rel_pc = (uint64_t)a->caller_pc;
         if (exe_base && rel_pc >= (uint64_t)exe_base && rel_pc < (uint64_t)exe_base + (uint64_t)exe_image_size) {
             rel_pc -= (uint64_t)exe_base;
@@ -1610,6 +2109,7 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
     if (thresh < 2U) thresh = 2U;
 
     uint32_t idx = (uint32_t)(h64 & (PC_TABLE_SIZE - 1));
+    int hit_counted = 0;
     for (uint32_t pr = 0; pr < 16; pr++) {
         uint64_t k = fa_atomic_load_u64(&pc_table[idx].key);
         if (FA_LIKELY(k == key)) {
@@ -1620,6 +2120,7 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
                 return aid;
             }
             uint32_t h = fa_atomic_fetch_add_u32(&pc_table[idx].hits, 1U) + 1U;
+            hit_counted = 1;
             if (FA_LIKELY(h < thresh)) return nursery_arena[bclass];
             break;
         }
@@ -1627,23 +2128,27 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
         idx = (idx + 1U) & (PC_TABLE_SIZE - 1);
     }
 
-    spin_lock(&pc_lock);
+    fa_lock(&pc_lock);
     idx = (uint32_t)(h64 & (PC_TABLE_SIZE - 1));
     for (uint32_t pr = 0; pr < 64; pr++) {
         uint64_t k = pc_table[idx].key;
         if (k == key) {
             if (pc_table[idx].arena_id != 0xFFFFU) {
                 uint16_t aid = pc_table[idx].arena_id;
-                spin_unlock(&pc_lock);
+                fa_unlock(&pc_lock);
                 tls_pc_cache[tidx].key = key;
                 tls_pc_cache[tidx].arena_id = aid;
                 return aid;
             }
-            if (pc_table[idx].hits >= thresh && next_arena < MAX_ARENAS) {
-                uint16_t aid = next_arena++;
+            uint32_t h = hit_counted
+                             ? fa_atomic_load_u32(&pc_table[idx].hits)
+                             : (fa_atomic_fetch_add_u32(&pc_table[idx].hits, 1U) + 1U);
+            if (h >= thresh && next_arena < MAX_ARENAS) {
+                uint16_t aid = next_arena;
                 init_arena(aid, (uint8_t)bclass, class_slots[bclass], caller, 0);
+                fa_atomic_store_u16(&next_arena, (uint16_t)(aid + 1U));
                 fa_atomic_store_u16(&pc_table[idx].arena_id, aid);
-                spin_unlock(&pc_lock);
+                fa_unlock(&pc_lock);
                 tls_pc_cache[tidx].key = key;
                 tls_pc_cache[tidx].arena_id = aid;
                 return aid;
@@ -1653,113 +2158,215 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
                 tls_pc_cache[tidx].key = key;
                 tls_pc_cache[tidx].arena_id = nursery_arena[bclass];
             }
-            spin_unlock(&pc_lock);
+            fa_unlock(&pc_lock);
             return nursery_arena[bclass];
         }
         if (k == 0) {
             pc_table[idx].hits = 1U;
-            uint16_t aid = (thresh <= 1U && next_arena < MAX_ARENAS) ? next_arena++ : 0xFFFFU;
-            pc_table[idx].arena_id = aid;
-            if (aid != 0xFFFFU) {
-                init_arena(aid, (uint8_t)bclass, class_slots[bclass], caller, 0);
-                tls_pc_cache[tidx].key = key;
-                tls_pc_cache[tidx].arena_id = aid;
-            }
+            pc_table[idx].arena_id = 0xFFFFU;
             fa_atomic_store_u64(&pc_table[idx].key, key);
-            uint16_t ret = (aid != 0xFFFFU) ? aid : nursery_arena[bclass];
-            spin_unlock(&pc_lock);
-            return ret;
+            fa_unlock(&pc_lock);
+            return nursery_arena[bclass];
         }
         idx = (idx + 1U) & (PC_TABLE_SIZE - 1);
     }
-    spin_unlock(&pc_lock);
+    fa_unlock(&pc_lock);
     return nursery_arena[bclass];
+}
+
+static uint16_t get_or_init_aligned_arena(uint32_t ai) {
+    uint16_t aid = fa_atomic_load_u16(&aligned_arena_id[ai]);
+    if (FA_LIKELY(aid != 0xFFFFU)) return aid;
+
+    fa_lock(&pc_lock);
+    aid = aligned_arena_id[ai];
+    if (aid == 0xFFFFU && next_arena < MAX_ARENAS) {
+        aid = next_arena;
+        init_arena(aid, 0xFF, 128U << ai, 0, 1);
+        arenas[aid].min_slab_pages = 1U;
+        arenas[aid].no_color = 1U;
+        fa_atomic_store_u16(&next_arena, (uint16_t)(aid + 1U));
+        fa_atomic_store_u16(&aligned_arena_id[ai], aid);
+    }
+    fa_unlock(&pc_lock);
+    return aid;
 }
 
 // ============================================================================
 // OS Fallback, Large Multi-Page Span, and Arena Slab Allocators
 // ============================================================================
+static int os_table_ensure_cap(void) {
+    if (os_table && (os_used + 1U) * 2U <= os_cap) return 1;
+    uint32_t ncap;
+    if (!os_table) {
+        ncap = OS_INIT_CAP;
+    } else if (os_count * 4U < os_cap) {
+        ncap = os_cap; // purge tombstones without doubling
+    } else {
+        ncap = os_cap << 1;
+        if (ncap <= os_cap) return 0;
+    }
+    size_t nbytes = (size_t)ncap * sizeof(OsAllocEntry);
+    OsAllocEntry *nt = (OsAllocEntry *)VirtualAlloc(NULL, nbytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!nt) return 0;
+
+    if (os_table) {
+        for (uint32_t i = 0; i < os_cap; i++) {
+            void *up = os_table[i].user_ptr;
+            if (up && up != OS_TOMBSTONE) {
+                uint32_t start = (uint32_t)(hash64((uint64_t)(uintptr_t)up) & (ncap - 1U));
+                for (uint32_t j = 0; j < ncap; j++) {
+                    uint32_t idx = (start + j) & (ncap - 1U);
+                    if (!nt[idx].user_ptr) {
+                        nt[idx] = os_table[i];
+                        break;
+                    }
+                }
+            }
+        }
+        VirtualFree(os_table, 0, MEM_RELEASE);
+    }
+    os_table = nt;
+    os_cap   = ncap;
+    os_used  = os_count;
+    return 1;
+}
+
 static void *os_fallback_alloc(size_t size, size_t align, int zero) {
     if (align < 4096ULL) align = 4096ULL;
-    if (FA_UNLIKELY(size > (1ULL << 46) || align > (1ULL << 30))) return NULL;
+    if (FA_UNLIKELY(size > (1ULL << 46) || align > (1ULL << 30))) {
+        errno = ENOMEM;
+        return NULL;
+    }
     size_t total = size + align;
     void *raw = VirtualAlloc(NULL, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!raw) return NULL;
+    if (!raw) {
+        errno = ENOMEM;
+        return NULL;
+    }
     uintptr_t up = ((uintptr_t)raw + align - 1ULL) & ~(align - 1ULL);
     size_t usable = total - (up - (uintptr_t)raw);
 
-    spin_lock(&os_lock);
-    uint32_t start = (uint32_t)(hash64((uint64_t)up) & (MAX_OS_FALLBACKS - 1));
-    for (uint32_t i = 0; i < MAX_OS_FALLBACKS; i++) {
-        uint32_t idx = (start + i) & (MAX_OS_FALLBACKS - 1);
-        if (!os_allocs[idx].user_ptr) {
-            os_allocs[idx].base     = raw;
-            os_allocs[idx].user_ptr = (void *)up;
-            os_allocs[idx].usable   = usable;
-            os_alloc_count++;
-            spin_unlock(&os_lock);
-            (void)zero; // fresh VirtualAlloc is guaranteed zero-filled by Windows
-            return (void *)up;
+    fa_lock(&os_lock);
+    if (!os_table_ensure_cap()) {
+        fa_unlock(&os_lock);
+        VirtualFree(raw, 0, MEM_RELEASE);
+        errno = ENOMEM;
+        return NULL;
+    }
+    uint32_t mask = os_cap - 1U;
+    uint32_t start = (uint32_t)(hash64((uint64_t)up) & mask);
+    uint32_t first_tomb = UINT32_MAX;
+    uint32_t dst = UINT32_MAX;
+    for (uint32_t i = 0; i < os_cap; i++) {
+        uint32_t idx = (start + i) & mask;
+        void *cur = os_table[idx].user_ptr;
+        if (!cur) {
+            dst = (first_tomb != UINT32_MAX) ? first_tomb : idx;
+            break;
+        }
+        if (cur == OS_TOMBSTONE && first_tomb == UINT32_MAX) {
+            first_tomb = idx;
         }
     }
-    spin_unlock(&os_lock);
-    VirtualFree(raw, 0, MEM_RELEASE);
-    return NULL;
+    if (dst == UINT32_MAX) dst = first_tomb;
+    if (dst == UINT32_MAX) {
+        fa_unlock(&os_lock);
+        VirtualFree(raw, 0, MEM_RELEASE);
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (os_table[dst].user_ptr == NULL) os_used++;
+    os_table[dst].base     = raw;
+    os_table[dst].user_ptr = (void *)up;
+    os_table[dst].usable   = usable;
+    fa_atomic_store_u32(&os_count, os_count + 1U);
+    fa_unlock(&os_lock);
+    (void)zero; // fresh VirtualAlloc is guaranteed zero-filled by Windows
+    return (void *)up;
 }
 
 static int os_fallback_free(void *p) {
+    if (FA_UNLIKELY(p == OS_TOMBSTONE)) return 0;
     // 1-cycle lock-free fast path for non-pool Windows HeapFree / CRT free pointers
-    if (FA_LIKELY(fa_atomic_load_u32(&os_alloc_count) == 0)) return 0;
-    spin_lock(&os_lock);
-    uint32_t start = (uint32_t)(hash64((uint64_t)(uintptr_t)p) & (MAX_OS_FALLBACKS - 1));
-    for (uint32_t i = 0; i < MAX_OS_FALLBACKS; i++) {
-        uint32_t idx = (start + i) & (MAX_OS_FALLBACKS - 1);
-        if (os_allocs[idx].user_ptr == p) {
-            void *base = os_allocs[idx].base;
-            os_allocs[idx].user_ptr = NULL;
-            os_allocs[idx].base     = NULL;
-            if (os_alloc_count > 0) os_alloc_count--;
-            spin_unlock(&os_lock);
+    if (FA_LIKELY(fa_atomic_load_u32(&os_count) == 0)) return 0;
+    fa_lock(&os_lock);
+    if (!os_table || os_count == 0) {
+        fa_unlock(&os_lock);
+        return 0;
+    }
+    uint32_t mask = os_cap - 1U;
+    uint32_t start = (uint32_t)(hash64((uint64_t)(uintptr_t)p) & mask);
+    for (uint32_t i = 0; i < os_cap; i++) {
+        uint32_t idx = (start + i) & mask;
+        void *cur = os_table[idx].user_ptr;
+        if (!cur) break;
+        if (cur == p) {
+            void *base = os_table[idx].base;
+            os_table[idx].user_ptr = OS_TOMBSTONE;
+            os_table[idx].base     = NULL;
+            fa_atomic_store_u32(&os_count, os_count - 1U);
+            fa_unlock(&os_lock);
             VirtualFree(base, 0, MEM_RELEASE);
             return 1;
         }
     }
-    spin_unlock(&os_lock);
+    fa_unlock(&os_lock);
     return 0;
 }
 
 static size_t os_fallback_usable(void *p, int *found) {
-    if (FA_LIKELY(fa_atomic_load_u32(&os_alloc_count) == 0)) {
+    if (FA_UNLIKELY(p == OS_TOMBSTONE)) {
         if (found) *found = 0;
         return 0;
     }
-    spin_lock(&os_lock);
-    uint32_t start = (uint32_t)(hash64((uint64_t)(uintptr_t)p) & (MAX_OS_FALLBACKS - 1));
-    for (uint32_t i = 0; i < MAX_OS_FALLBACKS; i++) {
-        uint32_t idx = (start + i) & (MAX_OS_FALLBACKS - 1);
-        if (os_allocs[idx].user_ptr == p) {
-            size_t u = os_allocs[idx].usable;
-            spin_unlock(&os_lock);
+    if (FA_LIKELY(fa_atomic_load_u32(&os_count) == 0)) {
+        if (found) *found = 0;
+        return 0;
+    }
+    fa_lock(&os_lock);
+    if (!os_table || os_count == 0) {
+        fa_unlock(&os_lock);
+        if (found) *found = 0;
+        return 0;
+    }
+    uint32_t mask = os_cap - 1U;
+    uint32_t start = (uint32_t)(hash64((uint64_t)(uintptr_t)p) & mask);
+    for (uint32_t i = 0; i < os_cap; i++) {
+        uint32_t idx = (start + i) & mask;
+        void *cur = os_table[idx].user_ptr;
+        if (!cur) break;
+        if (cur == p) {
+            size_t u = os_table[idx].usable;
+            fa_unlock(&os_lock);
             if (found) *found = 1;
             return u;
         }
     }
-    spin_unlock(&os_lock);
+    fa_unlock(&os_lock);
     if (found) *found = 0;
     return 0;
 }
 
 static void *large_span_alloc(size_t size, size_t align, int zero) {
-    if (FA_UNLIKELY(size > (1ULL << 46))) return NULL;
+    if (FA_UNLIKELY(size > (1ULL << 46))) {
+        errno = ENOMEM;
+        return NULL;
+    }
     if (align > PAGE_SIZE_FA) {
         return os_fallback_alloc(size, align, zero);
     }
     size_t aligned_req = (size + 63ULL) & ~63ULL;
     if (aligned_req == 0) aligned_req = 64ULL;
-    uint32_t npages = (uint32_t)((aligned_req + PAGE_SIZE_FA - 1ULL) >> PAGE_SHIFT);
-    if (npages == 0) npages = 1U;
+    size_t npages_sz = (aligned_req + PAGE_SIZE_FA - 1ULL) >> PAGE_SHIFT;
+    if (npages_sz == 0) npages_sz = 1ULL;
+    if (npages_sz > (size_t)pool_total_pages) {
+        return os_fallback_alloc(size, align, zero);
+    }
+    uint32_t npages = (uint32_t)npages_sz;
 
-    int32_t start = pool_alloc_pages(npages);
+    int is_fresh = 0;
+    int32_t start = pool_alloc_pages(npages, &is_fresh);
     if (FA_UNLIKELY(start < 0)) {
         return os_fallback_alloc(size, align, zero);
     }
@@ -1775,27 +2382,26 @@ static void *large_span_alloc(size_t size, size_t align, int zero) {
     }
 
     PageMeta *pm = &page_metas[start];
-    pm->usable_bytes = span_bytes - bias;
     pm->head_page    = (uint32_t)start;
     pm->free_count   = npages;
     pm->base_bias    = bias;
-    pm->kind         = KIND_LARGE_HEAD;
-
     for (uint32_t k = 1; k < npages; k++) {
         page_metas[start + (int32_t)k].head_page = (uint32_t)start;
-        page_metas[start + (int32_t)k].kind      = KIND_LARGE_TAIL;
+        fa_atomic_store_u8(&page_metas[start + (int32_t)k].kind, KIND_LARGE_TAIL);
     }
+    fa_atomic_store_u8(&pm->kind, KIND_LARGE_HEAD);
 
     void *p = pool_base + ((size_t)(uint32_t)start << PAGE_SHIFT) + bias;
-    // Zero full usable capacity so HeapSize / _recalloc_base invariants hold on recycled spans
-    if (zero) memset(p, 0, pm->usable_bytes);
+    // Zero full usable capacity on recycled spans so HeapSize / _recalloc_base invariants hold
+    if (zero && !is_fresh) memset(p, 0, span_bytes - bias);
     return p;
 }
 
+FA_NOINLINE
 static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
     if (FA_UNLIKELY(cfg_wtls && !tls_is_main)) {
         WtlsCache *wc = tls_wtls_ptr;
-        if (wc) {
+        if ((uintptr_t)wc > 1ULL) {
             WtlsBucket *bk = &wc->b[aid & (WTLS_BUCKETS - 1)];
             if (FA_LIKELY(bk->count > 0 && bk->arena_id == aid)) {
                 void *p = bk->ptrs[--bk->count];
@@ -1806,7 +2412,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
     }
 
     Arena *a = &arenas[aid];
-    spin_lock(&a->lock);
+    fa_lock(&a->lock);
 
     uint32_t pidx;
     if (FA_UNLIKELY(a->avail_len == 0)) {
@@ -1817,18 +2423,18 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
             spages <<= shift;
             if (spages > max_p) spages = max_p;
         }
-        int32_t np = pool_alloc_pages(spages);
+        int32_t np = pool_alloc_pages(spages, NULL);
         if (FA_UNLIKELY(np < 0 && spages > a->min_slab_pages)) {
             spages = a->min_slab_pages;
-            np = pool_alloc_pages(spages);
+            np = pool_alloc_pages(spages, NULL);
         }
         if (FA_UNLIKELY(np < 0)) {
-            spin_unlock(&a->lock);
+            fa_unlock(&a->lock);
             return os_fallback_alloc(req_size, 16, zero);
         }
         pidx = (uint32_t)np;
         size_t slab_bytes = (size_t)spages << PAGE_SHIFT;
-        int want_ckb = (cfg_color_kb > 0 && spages >= 8U);
+        int want_ckb = (!a->no_color && cfg_color_kb > 0 && spages >= 8U);
         if (want_ckb && cfg_even_color) {
             uint32_t s = a->slot_size;
             int is_odd64 = (s >= 192U) && ((s & 63U) == 0) && (((s >> 6) & 1U) == 1U);
@@ -1843,7 +2449,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         size_t tail_slack = slab_bytes - (size_t)nslots * a->slot_size;
 
         uint16_t bias = 0;
-        if (cfg_slack_col && tail_slack >= 64ULL) {
+        if (!a->no_color && cfg_slack_col && tail_slack >= 64ULL) {
             uint32_t max_lines = (uint32_t)(tail_slack >> 6);
             if (max_lines > 1023U) max_lines = 1023U;
             uint32_t seq = a->color_seq++;
@@ -1857,14 +2463,19 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         PageMeta *pm = &page_metas[pidx];
         uint64_t bm_cap = pm->bm ? pm->bm[-1] : 0ULL;
         if (!pm->bm || bm_cap < nwords) {
-            uint64_t *raw = (uint64_t *)meta_alloc((size_t)(nwords + 1U) * sizeof(uint64_t));
+            uint64_t *old_raw = pm->bm ? (pm->bm - 1) : NULL;
+            size_t got_bytes = 0;
+            uint64_t *raw = (uint64_t *)meta_alloc((size_t)(nwords + 1U) * sizeof(uint64_t), &got_bytes);
             if (FA_UNLIKELY(!raw)) {
-                spin_unlock(&a->lock);
-                pool_free_pages(pidx, spages, 0);
+                fa_unlock(&a->lock);
+                pool_free_pages(pidx, spages);
                 return os_fallback_alloc(req_size, 16, zero);
             }
-            raw[0] = nwords;
+            raw[0] = (got_bytes / sizeof(uint64_t)) - 1ULL;
             pm->bm = raw + 1;
+            if (old_raw) {
+                meta_free(old_raw, (size_t)(bm_cap + 1ULL) * sizeof(uint64_t));
+            }
         }
         for (uint32_t i = 0; i < full_w; i++) pm->bm[i] = ~0ULL;
         if (rem_b) pm->bm[full_w] = (1ULL << rem_b) - 1ULL;
@@ -1877,37 +2488,71 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         pm->hint_word  = 0;
         pm->arena_id   = aid;
         pm->slab_pages = (uint8_t)spages;
-        pm->kind       = KIND_SLAB_HEAD;
 
         for (uint32_t k = 1; k < spages; k++) {
             page_metas[pidx + k].head_page = pidx;
-            page_metas[pidx + k].kind      = KIND_SLAB_TAIL;
+            fa_atomic_store_u8(&page_metas[pidx + k].kind, KIND_SLAB_TAIL);
         }
+        fa_atomic_store_u8(&pm->kind, KIND_SLAB_HEAD);
 
         arena_heap_push(a, pidx);
-        a->slabs_minted++;
-        a->live_pages += spages;
-        if (a->live_pages > a->peak_pages) a->peak_pages = a->live_pages;
+        if (a->slabs_minted < 5U) a->slabs_minted++;
+        uint32_t lp = a->live_pages + spages;
+        fa_atomic_store_u32(&a->live_pages, lp);
+        if (lp > a->peak_pages) fa_atomic_store_u32(&a->peak_pages, lp);
     } else {
         pidx = a->avail_heap[0];
+        // Stay on the slab of the previous allocation while it has room.
+        // cur_pidx is reset under the arena lock once that slab empties, so it is always ours.
+        if (cfg_next_fit && a->cur_pidx != 0xFFFFFFFFU) {
+            PageMeta *cm = &page_metas[a->cur_pidx];
+            if (cm->free_count > 0U) pidx = a->cur_pidx;
+        }
     }
 
     PageMeta *pm = &page_metas[pidx];
     uint64_t *bm = pm->bm;
-    uint32_t w = pm->hint_word;
     uint32_t nw = (pm->num_slots + 63U) >> 6;
-    while (w < nw && bm[w] == 0) w++;
-    uint64_t bits = bm[w];
-    uint32_t b = fa_ctz64(bits);
-    bm[w] = bits & (bits - 1ULL);
-    pm->hint_word = (uint16_t)(bm[w] ? w : (w + 1U));
+    uint32_t w, b;
+    if (cfg_next_fit && pidx == a->cur_pidx) {
+        // Continue after the previous slot and wrap around
+        uint32_t s0 = a->cur_slot + 1U;
+        if (s0 >= pm->num_slots) s0 = 0;
+        w = s0 >> 6;
+        uint64_t bits = bm[w] & (~0ULL << (s0 & 63U));
+        uint32_t steps = 0;
+        while (!bits) {
+            if (FA_UNLIKELY(++steps > nw)) {
+                fa_unlock(&a->lock);
+                abort();
+            }
+            if (++w >= nw) w = 0;
+            bits = bm[w];
+        }
+        b = fa_ctz64(bits);
+        bm[w] &= ~(1ULL << b);
+        if (w == pm->hint_word && bm[w] == 0) pm->hint_word = (uint16_t)(w + 1U);
+    } else {
+        w = pm->hint_word;
+        while (w < nw && bm[w] == 0) w++;
+        if (FA_UNLIKELY(w >= nw)) {
+            fa_unlock(&a->lock);
+            abort();
+        }
+        uint64_t bits = bm[w];
+        b = fa_ctz64(bits);
+        bm[w] = bits & (bits - 1ULL);
+        pm->hint_word = (uint16_t)(bm[w] ? w : (w + 1U));
+    }
+    a->cur_pidx = pidx;
+    a->cur_slot = (w << 6) + b;
     if (--pm->free_count == 0) {
         arena_heap_remove(a, pidx);
     }
 
     size_t ssz  = a->slot_size;
     size_t bias = pm->base_bias;
-    spin_unlock(&a->lock);
+    fa_unlock(&a->lock);
 
     uint32_t slot = (w << 6) + b;
     void *p = pool_base + ((size_t)pidx << PAGE_SHIFT) + bias + (size_t)slot * ssz;
@@ -1925,7 +2570,8 @@ FA_INLINE int pick_base_class(size_t size) {
     return -1;
 }
 
-FA_INLINE void *dispatch_alloc(size_t size, int zero, uintptr_t caller) {
+FA_NOINLINE
+static void *dispatch_alloc(size_t size, int zero, uintptr_t caller) {
     ensure_init();
     if (FA_UNLIKELY(size > (1ULL << 46))) { errno = ENOMEM; return NULL; }
     if (FA_UNLIKELY(size == 0)) size = 1;
@@ -1937,7 +2583,8 @@ FA_INLINE void *dispatch_alloc(size_t size, int zero, uintptr_t caller) {
     return arena_alloc(aid, size, zero);
 }
 
-FA_INLINE void *dispatch_aligned_alloc(size_t align, size_t size, int zero, uintptr_t caller) {
+FA_NOINLINE
+static void *dispatch_aligned_alloc(size_t align, size_t size, int zero, uintptr_t caller) {
     ensure_init();
     if (FA_UNLIKELY(align == 0 || (align & (align - 1ULL)) != 0 || align > (1ULL << 30))) {
         errno = EINVAL;
@@ -1960,41 +2607,80 @@ FA_INLINE void *dispatch_aligned_alloc(size_t align, size_t size, int zero, uint
             bclass++;
         }
     }
+    if (align > 64ULL && align <= 32768ULL && size <= 32768ULL) {
+        size_t req = (size > align) ? size : align;
+        if (req < 128ULL) req = 128ULL;
+        uint32_t lg = 64U - fa_clz64(req - 1ULL);
+        uint32_t ai = (lg <= 7U) ? 0U : (lg - 7U);
+        if (ai <= 8U) {
+            uint16_t aid = get_or_init_aligned_arena(ai);
+            if (aid != 0xFFFFU) {
+                return arena_alloc(aid, size, zero);
+            }
+        }
+    }
     return large_span_alloc(size, align, zero);
 }
 
-static void arena_free_direct(void *p) {
-    uintptr_t off = (uintptr_t)p - (uintptr_t)pool_base;
-    uint32_t pidx = (uint32_t)(off >> PAGE_SHIFT);
-    uint32_t head = page_metas[pidx].head_page;
-    PageMeta *pm  = &page_metas[head];
-    Arena *a      = &arenas[pm->arena_id];
+static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageMeta *pm) {
+    uint16_t aid = fa_atomic_load_u16(&pm->arena_id);
+    if (FA_UNLIKELY(aid >= MAX_ARENAS)) abort();
+    Arena *a      = &arenas[aid];
     int recycle   = 0;
-    uint32_t spages = pm->slab_pages;
+    uint32_t spages = 0;
 
-    spin_lock(&a->lock);
-    uintptr_t coff = off - ((uintptr_t)head << PAGE_SHIFT) - pm->base_bias;
+    fa_lock(&a->lock);
+    uint8_t pkind = fa_atomic_load_u8(&page_metas[pidx].kind);
+    if (FA_UNLIKELY((pkind != KIND_SLAB_HEAD && pkind != KIND_SLAB_TAIL) ||
+                    page_metas[pidx].head_page != head ||
+                    fa_atomic_load_u8(&pm->kind) != KIND_SLAB_HEAD ||
+                    pm->arena_id != aid)) {
+        fa_unlock(&a->lock);
+        abort();
+    }
+    spages = pm->slab_pages;
+    uintptr_t slab_data_off = ((uintptr_t)head << PAGE_SHIFT) + pm->base_bias;
+    if (FA_UNLIKELY(off < slab_data_off)) {
+        fa_unlock(&a->lock);
+        abort();
+    }
+    uintptr_t coff = off - slab_data_off;
     uint32_t slot  = (uint32_t)(((uint64_t)coff * a->magic_mul) >> 40);
+    if (FA_UNLIKELY(slot >= pm->num_slots || (size_t)slot * a->slot_size != coff)) {
+        fa_unlock(&a->lock);
+        abort();
+    }
     uint32_t w     = slot >> 6;
     uint32_t b     = slot & 63U;
-    pm->bm[w] |= (1ULL << b);
+    uint64_t mask  = 1ULL << b;
+    if (FA_UNLIKELY((pm->bm[w] & mask) != 0)) {
+        fa_unlock(&a->lock);
+        abort();
+    }
+    pm->bm[w] |= mask;
     if (w < pm->hint_word) pm->hint_word = (uint16_t)w;
     uint32_t fc = ++pm->free_count;
     if (fc == 1U) {
         arena_heap_push(a, head);
     }
+    // An empty slab restarts at slot 0, and a recycled one must not stay the cursor
+    if (fc == pm->num_slots && a->cur_pidx == head) a->cur_pidx = 0xFFFFFFFFU;
     int can_recycle_last = cfg_full_recycle && !a->is_nursery && pm->num_slots >= 32U &&
                            (!cfg_recycle_hyst || a->peak_pages > a->min_slab_pages);
     if (fc == pm->num_slots && (a->avail_len > 1U || can_recycle_last)) {
         arena_heap_remove(a, head);
-        a->live_pages -= spages;
-        if (a->live_pages == 0) a->slabs_minted = 0;
+        uint32_t lp = a->live_pages - spages;
+        fa_atomic_store_u32(&a->live_pages, lp);
+        if (lp == 0) a->slabs_minted = 0;
+        for (uint32_t k = 0; k < spages; k++) {
+            fa_atomic_store_u8(&page_metas[head + k].kind, KIND_FREE);
+        }
         recycle = 1;
     }
-    spin_unlock(&a->lock);
+    fa_unlock(&a->lock);
 
     if (recycle) {
-        pool_free_pages(head, spages, 0);
+        pool_free_pages(head, spages);
     }
 }
 
@@ -2005,15 +2691,30 @@ FA_INLINE int try_dispatch_free(void *p) {
     uintptr_t off = (uintptr_t)p - (uintptr_t)pool_base;
     if (FA_LIKELY(off < (uintptr_t)psz)) {
         uint32_t pidx = (uint32_t)(off >> PAGE_SHIFT);
-        uint32_t head = page_metas[pidx].head_page;
-        PageMeta *pm  = &page_metas[head];
+        uint8_t pkind = fa_atomic_load_u8(&page_metas[pidx].kind);
 
-        if (FA_LIKELY(pm->kind == KIND_SLAB_HEAD)) {
+        if (FA_LIKELY(pkind == KIND_SLAB_HEAD || pkind == KIND_SLAB_TAIL)) {
+            uint32_t head = page_metas[pidx].head_page;
+            PageMeta *pm  = &page_metas[head];
             if (FA_UNLIKELY(cfg_wtls && !tls_is_main)) {
-                uint16_t aid = pm->arena_id;
-                if (arenas[aid].slot_size <= 8256U) {
+                if (FA_UNLIKELY(fa_atomic_load_u8(&pm->kind) != KIND_SLAB_HEAD)) {
+                    abort();
+                }
+                uint16_t aid = fa_atomic_load_u16(&pm->arena_id);
+                if (FA_UNLIKELY(aid >= MAX_ARENAS)) abort();
+                uint32_t ssz = arenas[aid].slot_size;
+                if (ssz <= 8256U) {
                     WtlsCache *wc = wtls_get_or_init();
                     if (FA_LIKELY(wc != NULL)) {
+                        uintptr_t slab_data_off = ((uintptr_t)head << PAGE_SHIFT) + pm->base_bias;
+                        if (FA_UNLIKELY(off < slab_data_off)) {
+                            abort();
+                        }
+                        uintptr_t coff = off - slab_data_off;
+                        uint32_t slot = (uint32_t)(((uint64_t)coff * arenas[aid].magic_mul) >> 40);
+                        if (FA_UNLIKELY(slot >= pm->num_slots || (size_t)slot * ssz != coff)) {
+                            abort();
+                        }
                         WtlsBucket *bk = &wc->b[aid & (WTLS_BUCKETS - 1)];
                         if (bk->count == 0) {
                             bk->arena_id = aid;
@@ -2021,22 +2722,30 @@ FA_INLINE int try_dispatch_free(void *p) {
                             bk->count    = 1;
                             return 1;
                         }
-                        if (bk->arena_id == aid && bk->count < WTLS_DEPTH) {
-                            bk->ptrs[bk->count++] = p;
-                            return 1;
+                        if (bk->arena_id == aid) {
+                            for (uint16_t j = 0; j < bk->count; j++) {
+                                if (FA_UNLIKELY(bk->ptrs[j] == p)) abort();
+                            }
+                            if (bk->count < WTLS_DEPTH) {
+                                bk->ptrs[bk->count++] = p;
+                                return 1;
+                            }
                         }
                     }
                 }
             }
-            arena_free_direct(p);
+            arena_free_direct(off, pidx, head, pm);
             return 1;
         }
 
-        if (pm->kind == KIND_LARGE_HEAD) {
-            pool_free_pages(head, pm->free_count, 1);
+        if (pkind == KIND_LARGE_HEAD) {
+            PageMeta *pm = &page_metas[pidx];
+            uintptr_t expected_off = ((uintptr_t)pidx << PAGE_SHIFT) + pm->base_bias;
+            if (FA_UNLIKELY(off != expected_off)) abort();
+            pool_free_large(pidx);
             return 1;
         }
-        return 1;
+        abort();
     }
     return os_fallback_free(p);
 }
@@ -2050,10 +2759,34 @@ FA_INLINE int try_query_usable_size(const void *p, size_t *out_sz) {
     uint64_t psz = fa_atomic_load_u64(&pool_size);
     uintptr_t off = (uintptr_t)p - (uintptr_t)pool_base;
     if (FA_LIKELY(off < (uintptr_t)psz)) {
-        uint32_t head = page_metas[off >> PAGE_SHIFT].head_page;
-        PageMeta *pm  = &page_metas[head];
-        if (pm->kind == KIND_SLAB_HEAD)  { *out_sz = arenas[pm->arena_id].slot_size; return 1; }
-        if (pm->kind == KIND_LARGE_HEAD) { *out_sz = pm->usable_bytes; return 1; }
+        uint32_t pidx = (uint32_t)(off >> PAGE_SHIFT);
+        uint8_t pkind = fa_atomic_load_u8(&page_metas[pidx].kind);
+        if (pkind == KIND_SLAB_HEAD || pkind == KIND_SLAB_TAIL) {
+            uint32_t head = page_metas[pidx].head_page;
+            PageMeta *pm  = &page_metas[head];
+            if (fa_atomic_load_u8(&pm->kind) != KIND_SLAB_HEAD) { *out_sz = 0; return 1; }
+            uint16_t aid = fa_atomic_load_u16(&pm->arena_id);
+            if (aid >= MAX_ARENAS) { *out_sz = 0; return 1; }
+            uintptr_t slab_data_off = ((uintptr_t)head << PAGE_SHIFT) + pm->base_bias;
+            if (off < slab_data_off) { *out_sz = 0; return 1; }
+            uintptr_t coff = off - slab_data_off;
+            Arena *a = &arenas[aid];
+            uint32_t slot = (uint32_t)(((uint64_t)coff * a->magic_mul) >> 40);
+            if (slot >= pm->num_slots || (size_t)slot * a->slot_size != coff) { *out_sz = 0; return 1; }
+            if (pm->bm && (fa_atomic_load_u64(&pm->bm[slot >> 6]) & (1ULL << (slot & 63U))) != 0) {
+                *out_sz = 0;
+                return 1;
+            }
+            *out_sz = a->slot_size;
+            return 1;
+        }
+        if (pkind == KIND_LARGE_HEAD) {
+            PageMeta *pm = &page_metas[pidx];
+            uintptr_t expected_off = ((uintptr_t)pidx << PAGE_SHIFT) + pm->base_bias;
+            if (off != expected_off) { *out_sz = 0; return 1; }
+            *out_sz = ((size_t)pm->free_count << PAGE_SHIFT) - pm->base_bias;
+            return 1;
+        }
         *out_sz = 0;
         return 1;
     }
@@ -2066,12 +2799,6 @@ FA_INLINE int try_query_usable_size(const void *p, size_t *out_sz) {
     return 0;
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-  #define FA_HOOK_FN FA_NOINLINE __attribute__((optimize("no-omit-frame-pointer")))
-#else
-  #define FA_HOOK_FN FA_NOINLINE
-#endif
-
 // ============================================================================
 // Hooked Win32 Heap APIs (Intercepts Static /MT CRT Allocations in factorio.exe)
 // ============================================================================
@@ -2081,19 +2808,21 @@ static LPVOID WINAPI hook_HeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes)
     if (FA_LIKELY(hHeap == process_heap &&
                   (dwFlags & ~(HEAP_ZERO_MEMORY | HEAP_NO_SERIALIZE)) == 0)) {
         uintptr_t caller = FA_RESOLVE_CALLER(1);
-        return dispatch_alloc((size_t)dwBytes, (dwFlags & HEAP_ZERO_MEMORY) != 0, caller);
+        void *p = dispatch_alloc((size_t)dwBytes, (dwFlags & HEAP_ZERO_MEMORY) != 0, caller);
+        if (FA_UNLIKELY(!p)) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return p;
     }
     return orig_HeapAlloc ? orig_HeapAlloc(hHeap, dwFlags, dwBytes)
                           : HeapAlloc(hHeap, dwFlags, dwBytes);
 }
 
-FA_HOOK_FN
-static LPVOID WINAPI hook_HeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes) {
-    ensure_init();
+FA_NOINLINE
+static LPVOID heap_realloc_impl(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes, uintptr_t caller) {
     if (!lpMem) {
         if (hHeap == process_heap && (dwFlags & ~(HEAP_ZERO_MEMORY | HEAP_NO_SERIALIZE)) == 0) {
-            uintptr_t caller = FA_RESOLVE_CALLER(1);
-            return dispatch_alloc((size_t)dwBytes, (dwFlags & HEAP_ZERO_MEMORY) != 0, caller);
+            void *p = dispatch_alloc((size_t)dwBytes, (dwFlags & HEAP_ZERO_MEMORY) != 0, caller);
+            if (FA_UNLIKELY(!p)) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return p;
         }
         return orig_HeapReAlloc ? orig_HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)
                                 : HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes);
@@ -2101,29 +2830,39 @@ static LPVOID WINAPI hook_HeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem,
 
     size_t cap = 0;
     if (try_query_usable_size(lpMem, &cap)) {
+        if (FA_UNLIKELY(cap == 0)) abort();
         if (dwBytes <= cap) {
             return lpMem;
         }
         if (dwFlags & HEAP_REALLOC_IN_PLACE_ONLY) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             return NULL;
         }
-        uintptr_t caller = FA_RESOLVE_CALLER(1);
         int zero = (dwFlags & HEAP_ZERO_MEMORY) != 0;
         void *np = dispatch_alloc((size_t)dwBytes, 0, caller);
         if (np) {
-            if (cap > 0) memcpy(np, lpMem, cap);
+            memcpy(np, lpMem, cap);
             if (zero) {
                 size_t new_cap = (size_t)dwBytes;
                 (void)try_query_usable_size(np, &new_cap);
                 if (new_cap > cap) memset((uint8_t *)np + cap, 0, new_cap - cap);
             }
             (void)try_dispatch_free(lpMem);
+        } else {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         }
         return np;
     }
     // Pre-hook or private-heap pointer: pass safely to original Windows HeapReAlloc
     return orig_HeapReAlloc ? orig_HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)
                             : HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes);
+}
+
+FA_HOOK_FN
+static LPVOID WINAPI hook_HeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes) {
+    ensure_init();
+    uintptr_t caller = FA_RESOLVE_CALLER(1);
+    return heap_realloc_impl(hHeap, dwFlags, lpMem, dwBytes, caller);
 }
 
 static BOOL WINAPI hook_HeapFree(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem) {
@@ -2157,46 +2896,55 @@ static void *__cdecl hook_calloc(size_t n, size_t size) {
     return dispatch_alloc(n * size, 1, FA_RESOLVE_CALLER(0));
 }
 
-FA_HOOK_FN
-static void *__cdecl hook_realloc(void *p, size_t size) {
-    uintptr_t caller = FA_RESOLVE_CALLER(0);
+FA_NOINLINE
+static void *crt_realloc_impl(void *p, size_t size, uintptr_t caller) {
     if (!p) return dispatch_alloc(size, 0, caller);
-    if (size == 0) {
-        if (!try_dispatch_free(p) && orig_free) orig_free(p);
-        return NULL;
-    }
     size_t cap = 0;
     if (try_query_usable_size(p, &cap)) {
+        if (FA_UNLIKELY(cap == 0)) abort();
+        if (size == 0) {
+            (void)try_dispatch_free(p);
+            return NULL;
+        }
         if (size <= cap) return p;
         void *np = dispatch_alloc(size, 0, caller);
         if (np) {
-            if (cap > 0) memcpy(np, p, cap);
+            memcpy(np, p, cap);
             (void)try_dispatch_free(p);
         }
         return np;
+    }
+    if (size == 0) {
+        if (orig_free) orig_free(p);
+        return NULL;
     }
     return orig_realloc ? orig_realloc(p, size) : NULL;
 }
 
 FA_HOOK_FN
-static void *__cdecl hook_recalloc(void *p, size_t n, size_t size) {
+static void *__cdecl hook_realloc(void *p, size_t size) {
+    return crt_realloc_impl(p, size, FA_RESOLVE_CALLER(0));
+}
+
+FA_NOINLINE
+static void *crt_recalloc_impl(void *p, size_t n, size_t size, uintptr_t caller) {
     if (n != 0 && size > ((size_t)-1) / n) {
         errno = ENOMEM;
         return NULL;
     }
     size_t total = n * size;
-    uintptr_t caller = FA_RESOLVE_CALLER(0);
     if (!p) return dispatch_alloc(total, 1, caller);
-    if (total == 0) {
-        if (!try_dispatch_free(p) && orig_free) orig_free(p);
-        return NULL;
-    }
     size_t cap = 0;
     if (try_query_usable_size(p, &cap)) {
+        if (FA_UNLIKELY(cap == 0)) abort();
+        if (total == 0) {
+            (void)try_dispatch_free(p);
+            return NULL;
+        }
         if (total <= cap) return p;
         void *np = dispatch_alloc(total, 0, caller);
         if (np) {
-            if (cap > 0) memcpy(np, p, cap);
+            memcpy(np, p, cap);
             size_t new_cap = total;
             (void)try_query_usable_size(np, &new_cap);
             if (new_cap > cap) memset((uint8_t *)np + cap, 0, new_cap - cap);
@@ -2204,7 +2952,16 @@ static void *__cdecl hook_recalloc(void *p, size_t n, size_t size) {
         }
         return np;
     }
+    if (total == 0) {
+        if (orig_free) orig_free(p);
+        return NULL;
+    }
     return orig_recalloc ? orig_recalloc(p, n, size) : NULL;
+}
+
+FA_HOOK_FN
+static void *__cdecl hook_recalloc(void *p, size_t n, size_t size) {
+    return crt_recalloc_impl(p, n, size, FA_RESOLVE_CALLER(0));
 }
 
 static void __cdecl hook_free(void *p) {
@@ -2222,6 +2979,7 @@ static size_t __cdecl hook_msize(void *p) {
 static void *__cdecl hook_expand(void *p, size_t size) {
     size_t cap = 0;
     if (try_query_usable_size(p, &cap)) {
+        if (FA_UNLIKELY(cap == 0)) abort();
         return (size <= cap) ? p : NULL;
     }
     return orig_expand ? orig_expand(p, size) : NULL;
@@ -2232,20 +2990,20 @@ static void *__cdecl hook_aligned_malloc(size_t size, size_t align) {
     return dispatch_aligned_alloc(align, size, 0, FA_RESOLVE_CALLER(0));
 }
 
-FA_HOOK_FN
-static void *__cdecl hook_aligned_realloc(void *p, size_t size, size_t align) {
+FA_NOINLINE
+static void *crt_aligned_realloc_impl(void *p, size_t size, size_t align, uintptr_t caller) {
     if (FA_UNLIKELY(align == 0 || (align & (align - 1ULL)) != 0 || align > (1ULL << 30))) {
         errno = EINVAL;
         return NULL;
     }
-    uintptr_t caller = FA_RESOLVE_CALLER(0);
     if (!p) return dispatch_aligned_alloc(align, size, 0, caller);
-    if (size == 0) {
-        if (!try_dispatch_free(p) && orig_aligned_free) orig_aligned_free(p);
-        return NULL;
-    }
     size_t cap = 0;
     if (try_query_usable_size(p, &cap)) {
+        if (FA_UNLIKELY(cap == 0)) abort();
+        if (size == 0) {
+            (void)try_dispatch_free(p);
+            return NULL;
+        }
         if (size <= cap && (((uintptr_t)p & (align - 1ULL)) == 0)) return p;
         void *np = dispatch_aligned_alloc(align, size, 0, caller);
         if (np) {
@@ -2255,7 +3013,16 @@ static void *__cdecl hook_aligned_realloc(void *p, size_t size, size_t align) {
         }
         return np;
     }
+    if (size == 0) {
+        if (orig_aligned_free) orig_aligned_free(p);
+        return NULL;
+    }
     return orig_aligned_realloc ? orig_aligned_realloc(p, size, align) : NULL;
+}
+
+FA_HOOK_FN
+static void *__cdecl hook_aligned_realloc(void *p, size_t size, size_t align) {
+    return crt_aligned_realloc_impl(p, size, align, FA_RESOLVE_CALLER(0));
 }
 
 static void __cdecl hook_aligned_free(void *p) {
@@ -2271,6 +3038,35 @@ static size_t __cdecl hook_aligned_msize(void *p, size_t align, size_t offset) {
     return orig_aligned_msize ? orig_aligned_msize(p, align, offset) : (size_t)-1;
 }
 
+FA_NOINLINE
+static void *cpp_new_impl(size_t size, uintptr_t caller) {
+    int saved_errno = errno;
+    void *p = dispatch_alloc(size, 0, caller);
+    if (FA_LIKELY(p != NULL)) {
+        errno = saved_errno;
+        return p;
+    }
+    if (orig_new) return orig_new(size);
+    abort();
+}
+
+FA_NOINLINE
+static void *cpp_new_aligned_impl(size_t size, size_t align, uintptr_t caller) {
+    int saved_errno = errno;
+    void *p = dispatch_aligned_alloc(align, size, 0, caller);
+    if (FA_LIKELY(p != NULL)) {
+        errno = saved_errno;
+        return p;
+    }
+    if (orig_new_aligned) return orig_new_aligned(size, align);
+    abort();
+}
+
+FA_HOOK_FN
+static void *__cdecl hook_new(size_t size) {
+    return cpp_new_impl(size, FA_RESOLVE_CALLER(0));
+}
+
 FA_HOOK_FN
 static void *__cdecl hook_new_nothrow(size_t size, const void *nt) {
     (void)nt;
@@ -2279,6 +3075,12 @@ static void *__cdecl hook_new_nothrow(size_t size, const void *nt) {
 
 FA_HOOK_FN
 static void *__cdecl hook_new_aligned(size_t size, size_t align) {
+    return cpp_new_aligned_impl(size, align, FA_RESOLVE_CALLER(0));
+}
+
+FA_HOOK_FN
+static void *__cdecl hook_new_aligned_nothrow(size_t size, size_t align, const void *nt) {
+    (void)nt;
     return dispatch_aligned_alloc(align, size, 0, FA_RESOLVE_CALLER(0));
 }
 
@@ -2323,16 +3125,6 @@ static void patch_iat_entry(void **slot, void *replacement, void **save_orig) {
     }
     fa_atomic_store_u64((volatile uint64_t *)slot, (uint64_t)(uintptr_t)replacement);
     VirtualProtect(slot, sizeof(void *), old_prot, &old_prot);
-}
-
-static int starts_with_ci(const char *s, const char *prefix) {
-    while (*prefix) {
-        char a = *s++, b = *prefix++;
-        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
-        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
-        if (a != b) return 0;
-    }
-    return 1;
 }
 
 static void hook_module_iat(HMODULE mod) {
@@ -2391,13 +3183,16 @@ static void hook_module_iat(HMODULE mod) {
                 if (strcmp(fn, "malloc") == 0 || strcmp(fn, "_malloc_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_malloc, (void **)&orig_malloc);
                 } else if (strcmp(fn, "??2@YAPEAX_K@Z") == 0 || strcmp(fn, "??_U@YAPEAX_K@Z") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_malloc, NULL);
+                    patch_iat_entry(slot, (void *)(uintptr_t)hook_new, (void **)&orig_new);
                 } else if (strcmp(fn, "??2@YAPEAX_KAEBUnothrow_t@std@@@Z") == 0 ||
                            strcmp(fn, "??_U@YAPEAX_KAEBUnothrow_t@std@@@Z") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_new_nothrow, NULL);
                 } else if (strcmp(fn, "??2@YAPEAX_KW4align_val_t@std@@@Z") == 0 ||
                            strcmp(fn, "??_U@YAPEAX_KW4align_val_t@std@@@Z") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_new_aligned, NULL);
+                    patch_iat_entry(slot, (void *)(uintptr_t)hook_new_aligned, (void **)&orig_new_aligned);
+                } else if (strcmp(fn, "??2@YAPEAX_KW4align_val_t@std@@AEBUnothrow_t@2@@Z") == 0 ||
+                           strcmp(fn, "??_U@YAPEAX_KW4align_val_t@std@@AEBUnothrow_t@2@@Z") == 0) {
+                    patch_iat_entry(slot, (void *)(uintptr_t)hook_new_aligned_nothrow, NULL);
                 } else if (strcmp(fn, "calloc") == 0 || strcmp(fn, "_calloc_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_calloc, (void **)&orig_calloc);
                 } else if (strcmp(fn, "realloc") == 0 || strcmp(fn, "_realloc_base") == 0) {
@@ -2443,21 +3238,47 @@ FA_EXPORT FA_HOOK_FN void *__cdecl fa_calloc(size_t n, size_t s) {
     return dispatch_alloc(n * s, 1, FA_RESOLVE_CALLER(0));
 }
 FA_EXPORT FA_HOOK_FN void *__cdecl fa_realloc(void *p, size_t s) {
-    uintptr_t caller = FA_RESOLVE_CALLER(0);
-    if (!p) return dispatch_alloc(s, 0, caller);
-    if (s == 0) { if (!try_dispatch_free(p) && orig_free) orig_free(p); return NULL; }
-    size_t cap = 0;
-    if (try_query_usable_size(p, &cap)) {
-        if (s <= cap) return p;
-        void *np = dispatch_alloc(s, 0, caller);
-        if (np) { if (cap > 0) memcpy(np, p, cap); (void)try_dispatch_free(p); }
-        return np;
-    }
-    return orig_realloc ? orig_realloc(p, s) : NULL;
+    return crt_realloc_impl(p, s, FA_RESOLVE_CALLER(0));
 }
+FA_EXPORT FA_HOOK_FN void *__cdecl fa_recalloc(void *p, size_t n, size_t s) {
+    return crt_recalloc_impl(p, n, s, FA_RESOLVE_CALLER(0));
+}
+FA_EXPORT FA_HOOK_FN void *__cdecl fa_aligned_malloc(size_t s, size_t align) {
+    return dispatch_aligned_alloc(align, s, 0, FA_RESOLVE_CALLER(0));
+}
+FA_EXPORT FA_HOOK_FN void *__cdecl fa_aligned_realloc(void *p, size_t s, size_t align) {
+    return crt_aligned_realloc_impl(p, s, align, FA_RESOLVE_CALLER(0));
+}
+FA_EXPORT void   __cdecl fa_aligned_free(void *p) { hook_aligned_free(p); }
 FA_EXPORT void   __cdecl fa_free(void *p)         { hook_free(p); }
 FA_EXPORT size_t __cdecl fa_usable_size(void *p)  { return hook_msize(p); }
 FA_EXPORT void   __cdecl fa_install_hooks(void)   { ensure_init(); hook_module_iat(GetModuleHandleA(NULL)); }
+
+#ifdef FA_TESTING
+static uint16_t fa_test_locked_arenas;
+static void fa_lock_all(void) {
+    fa_lock(&pc_lock);
+    uint16_t n = fa_atomic_load_u16(&next_arena);
+    fa_test_locked_arenas = n;
+    for (uint16_t i = 0; i < n; i++) {
+        fa_lock(&arenas[i].lock);
+    }
+    fa_lock(&huge_lock);
+    fa_lock(&pool_lock);
+    fa_lock(&meta_lock);
+    fa_lock(&os_lock);
+}
+static void fa_unlock_all(void) {
+    fa_unlock(&os_lock);
+    fa_unlock(&meta_lock);
+    fa_unlock(&pool_lock);
+    fa_unlock(&huge_lock);
+    for (uint16_t i = fa_test_locked_arenas; i > 0; i--) {
+        fa_unlock(&arenas[i - 1U].lock);
+    }
+    fa_unlock(&pc_lock);
+}
+#endif
 
 // ============================================================================
 // Optional Drop-In `version.dll` Proxy (-DFA_PROXY_VERSION)
@@ -2472,7 +3293,7 @@ static volatile int32_t real_version_lock;
 static HMODULE get_real_version_dll(void) {
     HMODULE h = (HMODULE)(uintptr_t)fa_atomic_load_u64((volatile uint64_t *)&real_version_dll);
     if (FA_LIKELY(h != NULL)) return h;
-    spin_lock(&real_version_lock);
+    fa_lock(&real_version_lock);
     h = real_version_dll;
     if (!h) {
         WCHAR sysdir[MAX_PATH];
@@ -2483,7 +3304,7 @@ static HMODULE get_real_version_dll(void) {
             fa_atomic_store_u64((volatile uint64_t *)&real_version_dll, (uint64_t)(uintptr_t)h);
         }
     }
-    spin_unlock(&real_version_lock);
+    fa_unlock(&real_version_lock);
     return h;
 }
 
@@ -2537,8 +3358,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             }
             break;
         case DLL_THREAD_DETACH:
-            if (tls_wtls_ptr) {
+            if ((uintptr_t)tls_wtls_ptr > 1ULL) {
                 wtls_flush_thread(tls_wtls_ptr);
+            } else {
+                tls_wtls_ptr = WTLS_EXITED;
             }
             break;
         case DLL_PROCESS_DETACH:
