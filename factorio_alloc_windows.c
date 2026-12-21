@@ -418,6 +418,7 @@ FA_INLINE void fa_unlock(volatile int32_t *lk) {
 #define MAX_CLASSES       128
 #define MAX_LUT_IDX       2053                         // (32832 + 15) >> 4
 #define MAX_ARENAS        8192
+#define ALIGNED_ARENAS    9                            // 128 B .. 32 KiB power-of-two slots
 #define PC_TABLE_SIZE     131072                       // Power of 2
 #define WRAP_CACHE_SIZE   16384
 #define OS_INIT_CAP       16384U
@@ -511,7 +512,7 @@ static WtlsCache        *wtls_free_list;
 static FA_ALIGNED(64) volatile uint64_t wrap_cache[WRAP_CACHE_SIZE];
 static volatile uint32_t stat_wrap_misses;
 
-#define OS_SLAB_BINS (MAX_CLASSES + 9)
+#define OS_SLAB_BINS (MAX_CLASSES + ALIGNED_ARENAS)
 
 typedef struct OsSlab {
     uint8_t       *base;
@@ -584,7 +585,7 @@ static Arena             arenas[MAX_ARENAS];
 static uint32_t          num_classes;
 static uint32_t          class_slots[MAX_CLASSES];
 static uint16_t          nursery_arena[MAX_CLASSES];
-static volatile uint16_t aligned_arena_id[9]; // 128 B .. 32 KiB power-of-two aligned arenas
+static uint16_t          first_aligned_arena; // first of ALIGNED_ARENAS consecutive arenas
 static volatile uint16_t next_arena;
 static uint8_t           size_lut[MAX_LUT_IDX + 1];
 static uint8_t           class_8b = 0xFF;
@@ -2146,9 +2147,6 @@ static void ensure_init(void) {
             int32_t st = (pool_uses_placeholders && s < mapped_slices) ? 0 : 2;
             fa_atomic_store_i32(&slice_state[s], st);
         }
-        for (uint32_t i = 0; i < 9; i++) {
-            fa_atomic_store_u16(&aligned_arena_id[i], 0xFFFFU);
-        }
 
         pool_total_pages = (uint32_t)(mapped_sz >> PAGE_SHIFT);
         page_bm_set_range(0, pool_total_pages);
@@ -2201,8 +2199,8 @@ static void ensure_init(void) {
         }
         for (uint32_t i = 0; i < nraw; i++) {
             uint32_t s = raw_slots[i];
-            int keep_tight = cfg_tight_big && (s == 2128U || s == 4640U);
-            if (!keep_tight) {
+            int keep_exact = (cfg_tight_big && (s == 2128U || s == 4640U)) || (!cfg_a600 && s == 608U);
+            if (!keep_exact) {
                 if (cfg_align64 >= 2 && s >= 192U && (s & 63U) != 0) {
                     s = (s + 63U) & ~63U;
                 } else if (cfg_align64 >= 1 && s >= 240U && (s & 63U) != 0) {
@@ -2225,7 +2223,15 @@ static void ensure_init(void) {
             nursery_arena[c] = (uint16_t)c;
             init_arena((uint16_t)c, (uint8_t)c, class_slots[c], 0, 1);
         }
-        fa_atomic_store_u16(&next_arena, (uint16_t)num_classes);
+        // Created up front because promoted call sites can use up every arena id
+        first_aligned_arena = (uint16_t)num_classes;
+        for (uint32_t i = 0; i < ALIGNED_ARENAS; i++) {
+            uint16_t aid = (uint16_t)(first_aligned_arena + i);
+            init_arena(aid, 0xFF, 128U << i, 0, 1);
+            arenas[aid].min_slab_pages = 1U;
+            arenas[aid].no_color = 1U;
+        }
+        fa_atomic_store_u16(&next_arena, (uint16_t)(first_aligned_arena + ALIGNED_ARENAS));
 
         uint32_t cur_c = (class_8b == 0) ? 1U : 0U;
         size_lut[0] = (uint8_t)cur_c;
@@ -2415,24 +2421,6 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
     tls_pc_cache[tidx].key = key;
     tls_pc_cache[tidx].arena_id = nursery_arena[bclass];
     return nursery_arena[bclass];
-}
-
-static uint16_t get_or_init_aligned_arena(uint32_t ai) {
-    uint16_t aid = fa_atomic_load_u16(&aligned_arena_id[ai]);
-    if (FA_LIKELY(aid != 0xFFFFU)) return aid;
-
-    if (!fa_lock(&pc_lock)) return 0xFFFFU;
-    aid = aligned_arena_id[ai];
-    if (aid == 0xFFFFU && next_arena < MAX_ARENAS) {
-        aid = next_arena;
-        init_arena(aid, 0xFF, 128U << ai, 0, 1);
-        arenas[aid].min_slab_pages = 1U;
-        arenas[aid].no_color = 1U;
-        fa_atomic_store_u16(&next_arena, (uint16_t)(aid + 1U));
-        fa_atomic_store_u16(&aligned_arena_id[ai], aid);
-    }
-    fa_unlock(&pc_lock);
-    return aid;
 }
 
 // ============================================================================
@@ -3118,15 +3106,8 @@ static void *dispatch_aligned_alloc(size_t align, size_t size, int zero, uintptr
     }
     if (align > 64ULL && align <= 32768ULL && size <= 32768ULL) {
         size_t req = (size > align) ? size : align;
-        if (req < 128ULL) req = 128ULL;
         uint32_t lg = 64U - fa_clz64(req - 1ULL);
-        uint32_t ai = (lg <= 7U) ? 0U : (lg - 7U);
-        if (ai <= 8U) {
-            uint16_t aid = get_or_init_aligned_arena(ai);
-            if (aid != 0xFFFFU) {
-                return arena_alloc(aid, size, zero);
-            }
-        }
+        return arena_alloc((uint16_t)(first_aligned_arena + lg - 7U), size, zero);
     }
     return large_span_alloc(size, align, zero);
 }
