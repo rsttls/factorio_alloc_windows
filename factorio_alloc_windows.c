@@ -652,14 +652,7 @@ typedef void   (__cdecl *PFN_free)(void *);
 typedef size_t (__cdecl *PFN_msize)(void *);
 typedef void  *(__cdecl *PFN_recalloc)(void *, size_t, size_t);
 typedef void  *(__cdecl *PFN_expand)(void *, size_t);
-typedef void  *(__cdecl *PFN_aligned_malloc)(size_t, size_t);
-typedef void  *(__cdecl *PFN_aligned_realloc)(void *, size_t, size_t);
-typedef void  *(__cdecl *PFN_aligned_recalloc)(void *, size_t, size_t, size_t);
-typedef void   (__cdecl *PFN_aligned_free)(void *);
-typedef size_t (__cdecl *PFN_aligned_msize)(void *, size_t, size_t);
-typedef void  *(__cdecl *PFN_new_aligned)(size_t, size_t);
 typedef void   (__cdecl *PFN_delete_sized)(void *, size_t);
-typedef void   (__cdecl *PFN_delete_sized_aligned)(void *, size_t, size_t);
 
 static PFN_HeapAlloc            orig_HeapAlloc;
 static PFN_HeapReAlloc          orig_HeapReAlloc;
@@ -667,22 +660,14 @@ static PFN_HeapFree             orig_HeapFree;
 static PFN_HeapSize             orig_HeapSize;
 static PFN_malloc               orig_malloc;
 static PFN_malloc               orig_new;
-static PFN_new_aligned          orig_new_aligned;
 static PFN_calloc               orig_calloc;
 static PFN_realloc              orig_realloc;
 static PFN_free                 orig_free;
 static PFN_free                 orig_delete;
 static PFN_delete_sized         orig_delete_sized;
-static PFN_delete_sized         orig_delete_aligned;
-static PFN_delete_sized_aligned orig_delete_sized_aligned;
 static PFN_msize                orig_msize;
 static PFN_recalloc             orig_recalloc;
 static PFN_expand               orig_expand;
-static PFN_aligned_malloc       orig_aligned_malloc;
-static PFN_aligned_realloc      orig_aligned_realloc;
-static PFN_aligned_recalloc     orig_aligned_recalloc;
-static PFN_aligned_free         orig_aligned_free;
-static PFN_aligned_msize        orig_aligned_msize;
 
 FA_INLINE uint64_t hash64(uint64_t k) {
     k ^= k >> 33;
@@ -3545,13 +3530,9 @@ static void *__cdecl hook_expand(void *p, size_t size) {
     return orig_expand ? orig_expand(p, size) : NULL;
 }
 
-FA_HOOK_FN
-static void *__cdecl hook_aligned_malloc(size_t size, size_t align) {
-    return dispatch_aligned_alloc(align, size, 0, FA_RESOLVE_CALLER(0));
-}
-
+// Behind the exported fa_aligned functions
 FA_NOINLINE
-static void *crt_aligned_realloc_impl(void *p, size_t size, size_t align, uintptr_t caller) {
+static void *aligned_realloc_impl(void *p, size_t size, size_t align, uintptr_t caller) {
     if (FA_UNLIKELY(align == 0 || (align & (align - 1ULL)) != 0 || align > (1ULL << 30))) {
         fa_set_errno(EINVAL);
         return NULL;
@@ -3569,20 +3550,12 @@ static void *crt_aligned_realloc_impl(void *p, size_t size, size_t align, uintpt
         void *np = dispatch_aligned_alloc(align, size, 0, caller);
         return (np || fits) ? move_block(p, cap, np, size, 0) : NULL;
     }
-    if (size == 0) {
-        if (orig_aligned_free) orig_aligned_free(p);
-        return NULL;
-    }
-    return orig_aligned_realloc ? orig_aligned_realloc(p, size, align) : NULL;
-}
-
-FA_HOOK_FN
-static void *__cdecl hook_aligned_realloc(void *p, size_t size, size_t align) {
-    return crt_aligned_realloc_impl(p, size, align, FA_RESOLVE_CALLER(0));
+    fa_set_errno(EINVAL);
+    return NULL;
 }
 
 FA_NOINLINE
-static void *crt_aligned_recalloc_impl(void *p, size_t n, size_t size, size_t align, uintptr_t caller) {
+static void *aligned_recalloc_impl(void *p, size_t n, size_t size, size_t align, uintptr_t caller) {
     if (FA_UNLIKELY(align == 0 || (align & (align - 1ULL)) != 0 || align > (1ULL << 30))) {
         fa_set_errno(EINVAL);
         return NULL;
@@ -3605,39 +3578,8 @@ static void *crt_aligned_recalloc_impl(void *p, size_t n, size_t size, size_t al
         void *np = dispatch_aligned_alloc(align, total, 0, caller);
         return (np || fits) ? move_block(p, cap, np, total, 1) : NULL;
     }
-    if (total == 0) {
-        if (orig_aligned_free) orig_aligned_free(p);
-        return NULL;
-    }
-    return orig_aligned_recalloc ? orig_aligned_recalloc(p, n, size, align) : NULL;
-}
-
-FA_HOOK_FN
-static void *__cdecl hook_aligned_recalloc(void *p, size_t n, size_t size, size_t align) {
-    return crt_aligned_recalloc_impl(p, n, size, align, FA_RESOLVE_CALLER(0));
-}
-
-static void __cdecl hook_aligned_free(void *p) {
-    if (!p) return;
-    if (try_dispatch_free(p)) return;
-    if (orig_aligned_free) orig_aligned_free(p);
-}
-
-static size_t __cdecl hook_aligned_msize(void *p, size_t align, size_t offset) {
-    (void)align; (void)offset;
-    if (!p) {
-        fa_set_errno(EINVAL);
-        return (size_t)-1;
-    }
-    size_t cap = 0;
-    if (try_query_usable_size(p, &cap)) {
-        if (cap == 0) {
-            fa_set_errno(EINVAL);
-            return (size_t)-1;
-        }
-        return cap;
-    }
-    return orig_aligned_msize ? orig_aligned_msize(p, align, offset) : (size_t)-1;
+    fa_set_errno(EINVAL);
+    return NULL;
 }
 
 FA_NOINLINE
@@ -3653,19 +3595,6 @@ static void *cpp_new_impl(size_t size, uintptr_t caller) {
     abort();
 }
 
-FA_NOINLINE
-static void *cpp_new_aligned_impl(size_t size, size_t align, uintptr_t caller) {
-    int saved_local = 0, saved_ucrt = 0, has_ucrt = 0;
-    fa_save_errno(&saved_local, &saved_ucrt, &has_ucrt);
-    void *p = dispatch_aligned_alloc(align, size, 0, caller);
-    if (FA_LIKELY(p != NULL)) {
-        fa_restore_errno(saved_local, saved_ucrt, has_ucrt);
-        return p;
-    }
-    if (orig_new_aligned) return orig_new_aligned(size, align);
-    abort();
-}
-
 FA_HOOK_FN
 static void *__cdecl hook_new(size_t size) {
     return cpp_new_impl(size, FA_RESOLVE_CALLER(0));
@@ -3675,17 +3604,6 @@ FA_HOOK_FN
 static void *__cdecl hook_new_nothrow(size_t size, const void *nt) {
     (void)nt;
     return dispatch_alloc(size, 0, FA_RESOLVE_CALLER(0));
-}
-
-FA_HOOK_FN
-static void *__cdecl hook_new_aligned(size_t size, size_t align) {
-    return cpp_new_aligned_impl(size, align, FA_RESOLVE_CALLER(0));
-}
-
-FA_HOOK_FN
-static void *__cdecl hook_new_aligned_nothrow(size_t size, size_t align, const void *nt) {
-    (void)nt;
-    return dispatch_aligned_alloc(align, size, 0, FA_RESOLVE_CALLER(0));
 }
 
 static void __cdecl hook_delete(void *p) {
@@ -3703,21 +3621,6 @@ static void __cdecl hook_delete_sized(void *p, size_t s) {
     else if (orig_free) orig_free(p);
 }
 
-static void __cdecl hook_delete_aligned(void *p, size_t align) {
-    if (!p) return;
-    if (try_dispatch_free(p)) return;
-    if (orig_delete_aligned) orig_delete_aligned(p, align);
-    else if (orig_aligned_free) orig_aligned_free(p);
-}
-
-static void __cdecl hook_delete_sized_aligned(void *p, size_t s, size_t align) {
-    if (!p) return;
-    if (try_dispatch_free(p)) return;
-    if (orig_delete_sized_aligned) orig_delete_sized_aligned(p, s, align);
-    else if (orig_delete_aligned) orig_delete_aligned(p, align);
-    else if (orig_aligned_free) orig_aligned_free(p);
-}
-
 // ============================================================================
 // PE Import Address Table (IAT) Patcher (Zero External Hooking Libraries)
 // ============================================================================
@@ -3732,7 +3635,7 @@ static void patch_iat_entry(void **slot, void *replacement, void **save_orig) {
     VirtualProtect(slot, sizeof(void *), old_prot, &old_prot);
 }
 
-static void hook_module_iat(HMODULE mod) {
+static void hook_module_iat(HMODULE mod, int allocs) {
     if (!mod || mod == self_hmod) return;
     static volatile int32_t dll_pinned = 0;
     if (fa_atomic_cas_i32(&dll_pinned, 0, 1)) {
@@ -3770,6 +3673,10 @@ static void hook_module_iat(HMODULE mod) {
             const IMAGE_IMPORT_BY_NAME *ibn = (const IMAGE_IMPORT_BY_NAME *)(base + orig_th->u1.AddressOfData);
             const char *fn = (const char *)ibn->Name;
             void **slot = (void **)&iat_th->u1.Function;
+            // HeapReAlloc never allocates from the pool for a block that is not from there
+            int is_alloc = (strstr(fn, "lloc") && !strstr(fn, "ReAlloc")) ||
+                           strncmp(fn, "??2", 3) == 0 || strncmp(fn, "??_U", 4) == 0;
+            if (is_alloc != allocs) continue;
 
             if (is_heap_dll) {
                 if (strcmp(fn, "HeapAlloc") == 0) {
@@ -3790,6 +3697,8 @@ static void hook_module_iat(HMODULE mod) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_HeapSize, NULL);
                 }
             }
+            // _aligned_malloc and its relatives are not hooked. The CRT keeps a header in front
+            // of these blocks, and other libraries would look for it in front of ours.
             if (is_crt_dll) {
                 if (strcmp(fn, "malloc") == 0 || strcmp(fn, "_malloc_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_malloc, (void **)&orig_malloc);
@@ -3798,12 +3707,6 @@ static void hook_module_iat(HMODULE mod) {
                 } else if (strcmp(fn, "??2@YAPEAX_KAEBUnothrow_t@std@@@Z") == 0 ||
                            strcmp(fn, "??_U@YAPEAX_KAEBUnothrow_t@std@@@Z") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_new_nothrow, NULL);
-                } else if (strcmp(fn, "??2@YAPEAX_KW4align_val_t@std@@@Z") == 0 ||
-                           strcmp(fn, "??_U@YAPEAX_KW4align_val_t@std@@@Z") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_new_aligned, (void **)&orig_new_aligned);
-                } else if (strcmp(fn, "??2@YAPEAX_KW4align_val_t@std@@AEBUnothrow_t@2@@Z") == 0 ||
-                           strcmp(fn, "??_U@YAPEAX_KW4align_val_t@std@@AEBUnothrow_t@2@@Z") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_new_aligned_nothrow, NULL);
                 } else if (strcmp(fn, "calloc") == 0 || strcmp(fn, "_calloc_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_calloc, (void **)&orig_calloc);
                 } else if (strcmp(fn, "realloc") == 0 || strcmp(fn, "_realloc_base") == 0) {
@@ -3816,30 +3719,12 @@ static void hook_module_iat(HMODULE mod) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_delete, (void **)&orig_delete);
                 } else if (strcmp(fn, "??3@YAXPEAX_K@Z") == 0 || strcmp(fn, "??_V@YAXPEAX_K@Z") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_delete_sized, (void **)&orig_delete_sized);
-                } else if (strcmp(fn, "??3@YAXPEAXW4align_val_t@std@@@Z") == 0 ||
-                           strcmp(fn, "??_V@YAXPEAXW4align_val_t@std@@@Z") == 0 ||
-                           strcmp(fn, "??3@YAXPEAXW4align_val_t@std@@AEBUnothrow_t@1@@Z") == 0 ||
-                           strcmp(fn, "??_V@YAXPEAXW4align_val_t@std@@AEBUnothrow_t@1@@Z") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_delete_aligned, (void **)&orig_delete_aligned);
-                } else if (strcmp(fn, "??3@YAXPEAX_KW4align_val_t@std@@@Z") == 0 ||
-                           strcmp(fn, "??_V@YAXPEAX_KW4align_val_t@std@@@Z") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_delete_sized_aligned, (void **)&orig_delete_sized_aligned);
                 } else if (strcmp(fn, "_msize") == 0 || strcmp(fn, "_msize_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_msize, (void **)&orig_msize);
                 } else if (strcmp(fn, "_recalloc") == 0 || strcmp(fn, "_recalloc_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_recalloc, (void **)&orig_recalloc);
                 } else if (strcmp(fn, "_expand") == 0 || strcmp(fn, "_expand_base") == 0) {
                     patch_iat_entry(slot, (void *)(uintptr_t)hook_expand, (void **)&orig_expand);
-                } else if (strcmp(fn, "_aligned_malloc") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_aligned_malloc, (void **)&orig_aligned_malloc);
-                } else if (strcmp(fn, "_aligned_realloc") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_aligned_realloc, (void **)&orig_aligned_realloc);
-                } else if (strcmp(fn, "_aligned_recalloc") == 0 || strcmp(fn, "_aligned_recalloc_base") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_aligned_recalloc, (void **)&orig_aligned_recalloc);
-                } else if (strcmp(fn, "_aligned_free") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_aligned_free, (void **)&orig_aligned_free);
-                } else if (strcmp(fn, "_aligned_msize") == 0) {
-                    patch_iat_entry(slot, (void *)(uintptr_t)hook_aligned_msize, (void **)&orig_aligned_msize);
                 }
             }
         }
@@ -3847,14 +3732,19 @@ static void hook_module_iat(HMODULE mod) {
 }
 
 static void install_process_hooks(void) {
-    hook_module_iat(GetModuleHandleA(NULL));
     static const char *const crt_mods[] = {
         "ucrtbase.dll", "ucrtbased.dll", "msvcrt.dll",
+        "msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll", "msvcr120.dll",
         "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"
     };
-    for (size_t i = 0; i < sizeof(crt_mods) / sizeof(crt_mods[0]); i++) {
-        HMODULE hm = GetModuleHandleA(crt_mods[i]);
-        if (hm) hook_module_iat(hm);
+    // All modules learn to free our blocks before the first one allocates them. Other
+    // threads already run when the library is injected into a running program.
+    for (int allocs = 0; allocs < 2; allocs++) {
+        hook_module_iat(GetModuleHandleA(NULL), allocs);
+        for (size_t i = 0; i < sizeof(crt_mods) / sizeof(crt_mods[0]); i++) {
+            HMODULE hm = GetModuleHandleA(crt_mods[i]);
+            if (hm) hook_module_iat(hm, allocs);
+        }
     }
 }
 
@@ -3876,12 +3766,12 @@ FA_EXPORT FA_HOOK_FN void *__cdecl fa_aligned_malloc(size_t s, size_t align) {
     return dispatch_aligned_alloc(align, s, 0, FA_RESOLVE_CALLER(0));
 }
 FA_EXPORT FA_HOOK_FN void *__cdecl fa_aligned_realloc(void *p, size_t s, size_t align) {
-    return crt_aligned_realloc_impl(p, s, align, FA_RESOLVE_CALLER(0));
+    return aligned_realloc_impl(p, s, align, FA_RESOLVE_CALLER(0));
 }
 FA_EXPORT FA_HOOK_FN void *__cdecl fa_aligned_recalloc(void *p, size_t n, size_t s, size_t align) {
-    return crt_aligned_recalloc_impl(p, n, s, align, FA_RESOLVE_CALLER(0));
+    return aligned_recalloc_impl(p, n, s, align, FA_RESOLVE_CALLER(0));
 }
-FA_EXPORT void   __cdecl fa_aligned_free(void *p) { hook_aligned_free(p); }
+FA_EXPORT void   __cdecl fa_aligned_free(void *p) { (void)try_dispatch_free(p); }
 FA_EXPORT void   __cdecl fa_free(void *p)         { hook_free(p); }
 FA_EXPORT size_t __cdecl fa_usable_size(void *p) {
     if (!p) return 0;
