@@ -151,22 +151,33 @@
   #define FA_UNLIKELY(x)   (x)
   #define FA_PAUSE()       _mm_pause()
   #define FA_EXPORT        __declspec(dllexport)
-  #define FA_NOAVX_ATTR
   #define FA_HOOK_FN       FA_NOINLINE
 #else
-  #define FA_INLINE        static inline __attribute__((always_inline))
+  // GCC inlines nothing that may use AVX into the hooks, which are built without it
+  #define FA_INLINE        static inline __attribute__((always_inline, target("no-avx")))
   #define FA_NOINLINE      __attribute__((noinline))
   #define FA_ALIGNED(n)    __attribute__((aligned(n)))
-  #define FA_TLS           __thread
   #define FA_LIKELY(x)     __builtin_expect(!!(x), 1)
   #define FA_UNLIKELY(x)   __builtin_expect(!!(x), 0)
   #define FA_PAUSE()       __builtin_ia32_pause()
   #define FA_EXPORT        __declspec(dllexport)
-  #define FA_NOAVX_ATTR    __attribute__((target("no-avx")))
   #if defined(__GNUC__) && !defined(__clang__)
     #define FA_HOOK_FN     FA_NOINLINE __attribute__((optimize("no-omit-frame-pointer"), target("no-avx")))
+    // Before version 16 GCC gets __thread variables from calloc, and calloc ends in the hooks.
+    // This reads the TLS block of the loader directly, like the code of the other compilers.
+    #define FA_TLS         __attribute__((section(".tls$"), used))
+    #define FA_TLS_GET(v)  (*(__typeof__(v) *)(fa_tls_block() + (uintptr_t)&(v) - \
+                                               (uintptr_t)_tls_used.StartAddressOfRawData))
+    extern ULONG _tls_index;
+    extern const IMAGE_TLS_DIRECTORY64 _tls_used;
+    FA_INLINE uintptr_t fa_tls_block(void) {
+        uintptr_t block;
+        __asm__("movq %%gs:0x58, %0\n\tmovq (%0,%1,8), %0" : "=&r"(block) : "r"((uintptr_t)_tls_index));
+        return block;
+    }
   #else
     #define FA_HOOK_FN     FA_NOINLINE __attribute__((target("no-avx")))
+    #define FA_TLS         __thread
   #endif
 #endif
 
@@ -195,7 +206,6 @@ FA_INLINE uint32_t fa_clz64(uint64_t x) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uint8_t fa_atomic_load_u8(volatile uint8_t *p) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -207,7 +217,6 @@ FA_INLINE uint8_t fa_atomic_load_u8(volatile uint8_t *p) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_u8(volatile uint8_t *p, uint8_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -218,7 +227,6 @@ FA_INLINE void fa_atomic_store_u8(volatile uint8_t *p, uint8_t v) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE int32_t fa_atomic_load_i32(volatile int32_t *p) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -230,7 +238,6 @@ FA_INLINE int32_t fa_atomic_load_i32(volatile int32_t *p) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE int32_t fa_atomic_load_i32_relaxed(volatile int32_t *p) {
 #ifdef _MSC_VER
     return *p;
@@ -239,7 +246,6 @@ FA_INLINE int32_t fa_atomic_load_i32_relaxed(volatile int32_t *p) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_i32(volatile int32_t *p, int32_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -250,7 +256,6 @@ FA_INLINE void fa_atomic_store_i32(volatile int32_t *p, int32_t v) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE int32_t fa_atomic_xchg_i32(volatile int32_t *p, int32_t v) {
 #ifdef _MSC_VER
     return (int32_t)_InterlockedExchange((volatile long *)p, (long)v);
@@ -259,7 +264,6 @@ FA_INLINE int32_t fa_atomic_xchg_i32(volatile int32_t *p, int32_t v) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE int fa_atomic_cas_i32(volatile int32_t *p, int32_t expected, int32_t desired) {
 #ifdef _MSC_VER
     return _InterlockedCompareExchange((volatile long *)p, (long)desired, (long)expected) == (long)expected;
@@ -268,7 +272,6 @@ FA_INLINE int fa_atomic_cas_i32(volatile int32_t *p, int32_t expected, int32_t d
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uint16_t fa_atomic_load_u16(volatile uint16_t *p) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -280,7 +283,6 @@ FA_INLINE uint16_t fa_atomic_load_u16(volatile uint16_t *p) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_u16(volatile uint16_t *p, uint16_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -291,7 +293,6 @@ FA_INLINE void fa_atomic_store_u16(volatile uint16_t *p, uint16_t v) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uint32_t fa_atomic_load_u32(volatile uint32_t *p) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -303,7 +304,6 @@ FA_INLINE uint32_t fa_atomic_load_u32(volatile uint32_t *p) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_u32(volatile uint32_t *p, uint32_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -314,7 +314,6 @@ FA_INLINE void fa_atomic_store_u32(volatile uint32_t *p, uint32_t v) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uint32_t fa_atomic_fetch_add_u32(volatile uint32_t *p, uint32_t add) {
 #ifdef _MSC_VER
     return (uint32_t)_InterlockedExchangeAdd((volatile long *)p, (long)add);
@@ -323,7 +322,6 @@ FA_INLINE uint32_t fa_atomic_fetch_add_u32(volatile uint32_t *p, uint32_t add) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uint64_t fa_atomic_load_u64(volatile uint64_t *p) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -335,7 +333,6 @@ FA_INLINE uint64_t fa_atomic_load_u64(volatile uint64_t *p) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE void fa_atomic_store_u64(volatile uint64_t *p, uint64_t v) {
 #ifdef _MSC_VER
     _ReadWriteBarrier();
@@ -346,7 +343,6 @@ FA_INLINE void fa_atomic_store_u64(volatile uint64_t *p, uint64_t v) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uint64_t fa_atomic_fetch_add_u64(volatile uint64_t *p, uint64_t add) {
 #ifdef _MSC_VER
     return (uint64_t)_InterlockedExchangeAdd64((volatile long long *)p, (long long)add);
@@ -496,6 +492,11 @@ typedef struct WtlsCache {
 
 static FA_TLS int        tls_is_main;
 static FA_TLS WtlsCache *tls_wtls_ptr;
+#ifdef FA_TLS_GET
+  #define tls_pc_cache FA_TLS_GET(tls_pc_cache)
+  #define tls_is_main  FA_TLS_GET(tls_is_main)
+  #define tls_wtls_ptr FA_TLS_GET(tls_wtls_ptr)
+#endif
 static WtlsCache        *wtls_free_list;
 
 // Packed single-word atomic entry:
@@ -676,7 +677,6 @@ static PFN_aligned_recalloc     orig_aligned_recalloc;
 static PFN_aligned_free         orig_aligned_free;
 static PFN_aligned_msize        orig_aligned_msize;
 
-FA_NOAVX_ATTR
 FA_INLINE uint64_t hash64(uint64_t k) {
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
@@ -1031,7 +1031,6 @@ static int looks_like_wrapper_site(uintptr_t pc, uint32_t func_size,
     return 0;
 }
 
-FA_NOAVX_ATTR
 FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
     if (pc < 0x10000ULL) return 0;
     if (!is_heap_direct && pc_in_exe_text(pc)) {
@@ -1104,7 +1103,6 @@ FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
     return d;
 }
 
-FA_NOAVX_ATTR
 FA_INLINE void fa_get_stack_bounds(ULONG_PTR *out_lo, ULONG_PTR *out_hi) {
 #ifdef _MSC_VER
     const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
@@ -1118,7 +1116,6 @@ FA_INLINE void fa_get_stack_bounds(ULONG_PTR *out_lo, ULONG_PTR *out_hi) {
 #endif
 }
 
-FA_NOAVX_ATTR
 FA_INLINE uintptr_t resolve_caller_slot(uintptr_t *ret_slot, int is_heap_direct) {
     uintptr_t pc = *ret_slot;
     if (!cfg_unwrap) return pc;
@@ -1146,7 +1143,6 @@ FA_INLINE uintptr_t resolve_caller_slot(uintptr_t *ret_slot, int is_heap_direct)
 #else
   // On MinGW-w64 GCC/Clang, verify that the frame-pointer return slot matches __builtin_return_address(0)
   // (scanning up to 8 qwords above RBP in case Win64 SEH pushed callee-saved registers before RBP).
-  FA_NOAVX_ATTR
   FA_INLINE uintptr_t resolve_caller_gcc(uintptr_t pc, uintptr_t *fp_slot, int is_heap_direct) {
       if (!cfg_unwrap) return pc;
       if (FA_LIKELY(*fp_slot == pc)) {
