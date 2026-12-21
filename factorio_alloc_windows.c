@@ -1659,6 +1659,24 @@ static void pool_free_large(uint32_t head) {
     fa_unlock(&pool_lock);
 }
 
+// Returns the unused tail pages of a large span to the pool, and its new usable size
+static size_t pool_shrink_large(uint32_t head, size_t size) {
+    PageMeta *pm = &page_metas[head];
+    uint32_t keep = (uint32_t)((pm->base_bias + size + PAGE_SIZE_FA - 1ULL) >> PAGE_SHIFT);
+    if (keep == 0) keep = 1U;
+    if (keep < pm->free_count && fa_lock(&pool_lock)) {
+        uint32_t drop = pm->free_count - keep;
+        for (uint32_t k = 0; k < drop; k++) {
+            fa_atomic_store_u8(&page_metas[head + keep + k].kind, KIND_FREE);
+        }
+        pm->free_count = keep;
+        page_bm_set_range(head + keep, drop);
+        if (pool_live_pages >= drop) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - drop);
+        fa_unlock(&pool_lock);
+    }
+    return ((size_t)pm->free_count << PAGE_SHIFT) - pm->base_bias;
+}
+
 // ============================================================================
 // Exact Per-Arena Binary Min-Heap of Partially-Free Slabs
 // ============================================================================
@@ -2795,6 +2813,24 @@ static size_t os_fallback_usable(void *p, int *found) {
     return u;
 }
 
+// Returns the unused tail pages of a fallback block to Windows, and its new usable size
+static size_t os_fallback_shrink(void *p, size_t size, size_t cap) {
+    size_t keep = (size + 4095ULL) & ~4095ULL;
+    if (keep == 0) keep = 4096ULL;
+    if (keep >= cap || !fa_lock(&os_lock)) return cap;
+    OsAllocEntry *e = os_table_find(p);
+    if (e && !e->slab) {
+        DWORD saved_err = GetLastError();
+        if (VirtualFree((uint8_t *)p + keep, cap - keep, MEM_DECOMMIT)) {
+            e->usable = keep;
+            cap = keep;
+        }
+        SetLastError(saved_err);
+    }
+    fa_unlock(&os_lock);
+    return cap;
+}
+
 static void *large_span_alloc(size_t size, size_t align, int zero) {
     if (FA_UNLIKELY(size > (1ULL << 46))) {
         fa_set_errno(ENOMEM);
@@ -2868,7 +2904,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
     if (!fa_lock(&a->lock)) return os_arena_fallback_alloc(a, req_size, zero);
 
     uint32_t pidx;
-    int minted_fresh = 0;
+    uint32_t fresh_pidx = 0xFFFFFFFFU; // new slab in pages that nobody used before
     while (FA_UNLIKELY(a->avail_len == 0)) {
         uint32_t spages = a->min_slab_pages;
         if (cfg_geom_slab > 0 && !a->is_nursery) {
@@ -2970,7 +3006,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         uint32_t lp = a->live_pages + spages;
         fa_atomic_store_u32(&a->live_pages, lp);
         if (lp > a->peak_pages) fa_atomic_store_u32(&a->peak_pages, lp);
-        minted_fresh = is_fresh;
+        if (is_fresh) fresh_pidx = pidx;
         break;
     }
 
@@ -3002,8 +3038,9 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
             bits = bm[w];
         }
         b = fa_ctz64(bits);
-        bm[w] &= ~(1ULL << b);
-        if (w == pm->hint_word && bm[w] == 0) pm->hint_word = (uint16_t)(w + 1U);
+        uint64_t left = bm[w] & ~(1ULL << b);
+        fa_atomic_store_u64(&bm[w], left);
+        if (w == pm->hint_word && left == 0) pm->hint_word = (uint16_t)(w + 1U);
     } else {
         w = pm->hint_word;
         while (w < nw && bm[w] == 0) w++;
@@ -3013,8 +3050,9 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         }
         uint64_t bits = bm[w];
         b = fa_ctz64(bits);
-        bm[w] = bits & (bits - 1ULL);
-        pm->hint_word = (uint16_t)(bm[w] ? w : (w + 1U));
+        uint64_t left = bits & (bits - 1ULL);
+        fa_atomic_store_u64(&bm[w], left);
+        pm->hint_word = (uint16_t)(left ? w : (w + 1U));
     }
     a->cur_pidx = pidx;
     a->cur_slot = (w << 6) + b;
@@ -3029,7 +3067,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
     uint32_t slot = (w << 6) + b;
     void *p = pool_base + ((size_t)pidx << PAGE_SHIFT) + bias + (size_t)slot * ssz;
     // Invariant Z: keep slack zeroed on reused slots so HeapSize / _recalloc_base invariants hold
-    if (!minted_fresh) {
+    if (pidx != fresh_pidx) {
         if (zero) memset(p, 0, ssz);
         else if (req_size < ssz) memset((uint8_t *)p + req_size, 0, ssz - req_size);
     }
@@ -3058,7 +3096,8 @@ static void *dispatch_alloc(size_t size, int zero, uintptr_t caller) {
     ensure_init();
     fa_claim_main_thread();
     if (FA_UNLIKELY(size > (1ULL << 46))) { fa_set_errno(ENOMEM); return NULL; }
-    if (FA_UNLIKELY(size == 0)) size = 1;
+    // A block that is larger than requested has to be zero behind the requested size
+    if (FA_UNLIKELY(size == 0)) { size = 1; zero = 1; }
     int bclass = pick_base_class(size);
     if (FA_UNLIKELY(bclass < 0)) {
         return large_span_alloc(size, 16, zero);
@@ -3076,9 +3115,9 @@ static void *dispatch_aligned_alloc(size_t align, size_t size, int zero, uintptr
         return NULL;
     }
     if (FA_UNLIKELY(size > (1ULL << 46))) { fa_set_errno(ENOMEM); return NULL; }
-    if (FA_UNLIKELY(size == 0)) size = 1;
+    if (FA_UNLIKELY(size == 0)) { size = 1; zero = 1; }
     if (align <= 16ULL) {
-        if (align > 8ULL && size <= 8ULL) size = 16ULL;
+        if (align > 8ULL && size <= 8ULL) { size = 16ULL; zero = 1; }
         return dispatch_alloc(size, zero, caller);
     }
     if (align <= 64ULL && size <= 32832ULL) {
@@ -3138,15 +3177,17 @@ static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageM
     uint32_t w     = slot >> 6;
     uint32_t b     = slot & 63U;
     uint64_t mask  = 1ULL << b;
-    if (FA_UNLIKELY((pm->bm[w] & mask) != 0)) {
+    uint64_t word  = pm->bm[w];
+    if (FA_UNLIKELY((word & mask) != 0)) {
         fa_unlock(&a->lock);
         abort();
     }
-    pm->bm[w] |= mask;
+    fa_atomic_store_u64(&pm->bm[w], word | mask);
     if (w < pm->hint_word) pm->hint_word = (uint16_t)w;
     uint32_t fc = ++pm->free_count;
     int pushed = 1;
-    if (fc == 1U) {
+    // A full slab is not in the heap. When the push fails the next free tries it again.
+    if (pm->heap_pos == 0xFFFFFFFFU) {
         pushed = arena_heap_push(a, head);
     }
     // An empty slab restarts at slot 0, and a recycled one must not stay the cursor
@@ -3291,6 +3332,43 @@ FA_INLINE int try_query_usable_size(const void *p, size_t *out_sz) {
     return 0;
 }
 
+// Shrinks a block to size bytes and zeroes the rest of it. Returns 0 when a smaller
+// block should replace it, only for blocks that may move and use less than half.
+static int shrink_in_place(void *p, size_t size, size_t cap, int may_move) {
+    if (size < cap / 2U) {
+        uintptr_t off = (uintptr_t)p - (uintptr_t)pool_base;
+        if (off >= (uintptr_t)fa_atomic_load_u64(&pool_size)) {
+            cap = os_fallback_shrink(p, size, cap);
+        } else {
+            uint32_t pidx = (uint32_t)(off >> PAGE_SHIFT);
+            int bclass = pick_base_class(size);
+            if (fa_atomic_load_u8(&page_metas[pidx].kind) == KIND_LARGE_HEAD) {
+                if (may_move && bclass >= 0) return 0;
+                cap = pool_shrink_large(pidx, size);
+            } else if (may_move) {
+                // Slots of the aligned arenas stay, a new block would lose the alignment
+                const Arena *a = &arenas[page_metas[page_metas[pidx].head_page].arena_id];
+                if (a->base_class != 0xFF && class_slots[bclass] < cap) return 0;
+            }
+        }
+    }
+    memset((uint8_t *)p + size, 0, cap - size);
+    return 1;
+}
+
+// Moves a block of cap bytes to np and frees it. Without np a smaller size keeps the block.
+static void *move_block(void *p, size_t cap, void *np, size_t size, int zero) {
+    if (FA_UNLIKELY(!np)) {
+        if (size > cap) return NULL;
+        (void)shrink_in_place(p, size, cap, 0);
+        return p;
+    }
+    memcpy(np, p, (size < cap) ? size : cap);
+    if (zero && size > cap) memset((uint8_t *)np + cap, 0, size - cap);
+    (void)try_dispatch_free(p);
+    return np;
+}
+
 // ============================================================================
 // Hooked Win32 Heap APIs (Intercepts Static /MT CRT Allocations in factorio.exe)
 // ============================================================================
@@ -3321,26 +3399,11 @@ static LPVOID heap_realloc_impl(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_
     size_t cap = 0;
     if (try_query_usable_size(lpMem, &cap)) {
         if (FA_UNLIKELY(cap == 0)) abort();
-        if (dwBytes <= cap) {
-            if (dwBytes < cap) memset((uint8_t *)lpMem + dwBytes, 0, cap - dwBytes);
-            return lpMem;
-        }
-        if (dwFlags & HEAP_REALLOC_IN_PLACE_ONLY) {
-            if (dwFlags & HEAP_GENERATE_EXCEPTIONS) RaiseException(STATUS_NO_MEMORY, 0, 0, NULL);
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return NULL;
-        }
-        int zero = (dwFlags & HEAP_ZERO_MEMORY) != 0;
-        void *np = dispatch_alloc((size_t)dwBytes, 0, caller);
-        if (np) {
-            memcpy(np, lpMem, cap);
-            if (zero) {
-                size_t new_cap = (size_t)dwBytes;
-                (void)try_query_usable_size(np, &new_cap);
-                if (new_cap > cap) memset((uint8_t *)np + cap, 0, new_cap - cap);
-            }
-            (void)try_dispatch_free(lpMem);
-        } else {
+        int may_move = (dwFlags & HEAP_REALLOC_IN_PLACE_ONLY) == 0;
+        if (dwBytes <= cap && shrink_in_place(lpMem, (size_t)dwBytes, cap, may_move)) return lpMem;
+        void *np = may_move ? dispatch_alloc((size_t)dwBytes, 0, caller) : NULL;
+        np = move_block(lpMem, cap, np, (size_t)dwBytes, (dwFlags & HEAP_ZERO_MEMORY) != 0);
+        if (FA_UNLIKELY(!np)) {
             if (dwFlags & HEAP_GENERATE_EXCEPTIONS) RaiseException(STATUS_NO_MEMORY, 0, 0, NULL);
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         }
@@ -3402,16 +3465,8 @@ static void *crt_realloc_impl(void *p, size_t size, uintptr_t caller) {
             (void)try_dispatch_free(p);
             return NULL;
         }
-        if (size <= cap) {
-            if (size < cap) memset((uint8_t *)p + size, 0, cap - size);
-            return p;
-        }
-        void *np = dispatch_alloc(size, 0, caller);
-        if (np) {
-            memcpy(np, p, cap);
-            (void)try_dispatch_free(p);
-        }
-        return np;
+        if (size <= cap && shrink_in_place(p, size, cap, 1)) return p;
+        return move_block(p, cap, dispatch_alloc(size, 0, caller), size, 0);
     }
     if (size == 0) {
         if (orig_free) orig_free(p);
@@ -3440,19 +3495,8 @@ static void *crt_recalloc_impl(void *p, size_t n, size_t size, uintptr_t caller)
             (void)try_dispatch_free(p);
             return NULL;
         }
-        if (total <= cap) {
-            if (total < cap) memset((uint8_t *)p + total, 0, cap - total);
-            return p;
-        }
-        void *np = dispatch_alloc(total, 0, caller);
-        if (np) {
-            memcpy(np, p, cap);
-            size_t new_cap = total;
-            (void)try_query_usable_size(np, &new_cap);
-            if (new_cap > cap) memset((uint8_t *)np + cap, 0, new_cap - cap);
-            (void)try_dispatch_free(p);
-        }
-        return np;
+        if (total <= cap && shrink_in_place(p, total, cap, 1)) return p;
+        return move_block(p, cap, dispatch_alloc(total, 0, caller), total, 1);
     }
     if (total == 0) {
         if (orig_free) orig_free(p);
@@ -3496,11 +3540,7 @@ static void *__cdecl hook_expand(void *p, size_t size) {
     size_t cap = 0;
     if (try_query_usable_size(p, &cap)) {
         if (FA_UNLIKELY(cap == 0)) abort();
-        if (size <= cap) {
-            if (size < cap) memset((uint8_t *)p + size, 0, cap - size);
-            return p;
-        }
-        return NULL;
+        return (size <= cap && shrink_in_place(p, size, cap, 0)) ? p : NULL;
     }
     return orig_expand ? orig_expand(p, size) : NULL;
 }
@@ -3524,17 +3564,10 @@ static void *crt_aligned_realloc_impl(void *p, size_t size, size_t align, uintpt
             (void)try_dispatch_free(p);
             return NULL;
         }
-        if (size <= cap && (((uintptr_t)p & (align - 1ULL)) == 0)) {
-            if (size < cap) memset((uint8_t *)p + size, 0, cap - size);
-            return p;
-        }
+        int fits = size <= cap && ((uintptr_t)p & (align - 1ULL)) == 0;
+        if (fits && shrink_in_place(p, size, cap, 1)) return p;
         void *np = dispatch_aligned_alloc(align, size, 0, caller);
-        if (np) {
-            size_t cpy = (cap < size) ? cap : size;
-            if (cpy > 0) memcpy(np, p, cpy);
-            (void)try_dispatch_free(p);
-        }
-        return np;
+        return (np || fits) ? move_block(p, cap, np, size, 0) : NULL;
     }
     if (size == 0) {
         if (orig_aligned_free) orig_aligned_free(p);
@@ -3567,20 +3600,10 @@ static void *crt_aligned_recalloc_impl(void *p, size_t n, size_t size, size_t al
             (void)try_dispatch_free(p);
             return NULL;
         }
-        if (total <= cap && (((uintptr_t)p & (align - 1ULL)) == 0)) {
-            if (total < cap) memset((uint8_t *)p + total, 0, cap - total);
-            return p;
-        }
+        int fits = total <= cap && ((uintptr_t)p & (align - 1ULL)) == 0;
+        if (fits && shrink_in_place(p, total, cap, 1)) return p;
         void *np = dispatch_aligned_alloc(align, total, 0, caller);
-        if (np) {
-            size_t cpy = (cap < total) ? cap : total;
-            memcpy(np, p, cpy);
-            size_t new_cap = total;
-            (void)try_query_usable_size(np, &new_cap);
-            if (new_cap > cpy) memset((uint8_t *)np + cpy, 0, new_cap - cpy);
-            (void)try_dispatch_free(p);
-        }
-        return np;
+        return (np || fits) ? move_block(p, cap, np, total, 1) : NULL;
     }
     if (total == 0) {
         if (orig_aligned_free) orig_aligned_free(p);
