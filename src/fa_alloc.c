@@ -48,6 +48,13 @@ static void ensure_init(void) {
                             }
                         }
                     }
+                    const IMAGE_DATA_DIRECTORY *ex =
+                        &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+                    if (ex->VirtualAddress && ex->VirtualAddress < exe_image_size &&
+                        ex->Size <= exe_image_size - ex->VirtualAddress) {
+                        exe_funcs      = (const RUNTIME_FUNCTION *)(exe_base + ex->VirtualAddress);
+                        exe_func_count = ex->Size / (DWORD)sizeof(RUNTIME_FUNCTION);
+                    }
                 }
             }
         }
@@ -73,6 +80,7 @@ static void ensure_init(void) {
         cfg_allow_8b     = env_flag("FA_ALLOW_8B",     0);
         cfg_tight_big    = env_flag("FA_TIGHT",        0);
         cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
+        cfg_sym          = env_flag("FA_SYM",          1);
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
 
         if (cfg_pc_shift < 0) cfg_pc_shift = 0;
@@ -104,6 +112,10 @@ static void ensure_init(void) {
         }
         if (!pc_table) {
             cfg_promote = 0;
+        }
+        if (cfg_sym && exe_func_count > 0 && cfg_promote > 0) {
+            func_arena_table = (FuncArenaEntry *)VirtualAlloc(NULL, FUNC_ARENA_SIZE * sizeof(FuncArenaEntry),
+                                                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         }
 
         size_t mapped_sz = 0;
@@ -252,11 +264,11 @@ static void on_exit_stats(int is_process_exit) {
     uint64_t mb = fa_atomic_load_u64(&meta_bump);
     uint16_t na = fa_atomic_load_u16(&next_arena);
 
-    char buf[2560];
-    int pos = snprintf(buf, sizeof(buf),
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf),
         "\n[FA-WIN] 1GiB HugePages: %.2f GiB | 2MiB LargePages: %.2f GiB | 4KiB committed: %.2f GiB / %.1f GiB virtual\n"
         "[FA-WIN] peak-live: %.1f MiB | high-water: %.1f MiB | meta: %.1f MiB | arenas: %u/%u | wrap-misses: %u | "
-        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d\n",
+        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d sym=%d(%u entries)\n",
         (double)h1g / (1024.0 * 1024.0 * 1024.0),
         (double)l2m / (1024.0 * 1024.0 * 1024.0),
         (double)c4k / (1024.0 * 1024.0 * 1024.0),
@@ -267,19 +279,20 @@ static void on_exit_stats(int is_process_exit) {
         (unsigned)na, (unsigned)MAX_ARENAS,
         (unsigned)fa_atomic_load_u32(&stat_wrap_misses),
         cfg_lazy, cfg_align64, cfg_odd64, cfg_pc_shift, cfg_color_kb,
-        cfg_even_color, cfg_recycle_hyst, cfg_wtls, cfg_next_fit);
-    if (pos < 0) pos = 0;
-    if (pos >= (int)sizeof(buf)) pos = (int)sizeof(buf) - 1;
-
-    uint16_t top[15];
+        cfg_even_color, cfg_recycle_hyst, cfg_wtls, cfg_next_fit,
+        cfg_sym, func_arena_table ? (unsigned)exe_func_count : 0U);
+    write_stderr_sn(buf, sizeof(buf), n);
+    int max_show = (cfg_stats >= 2) ? 128 : 25;
+    uint16_t top[128];
     int top_n = 0;
     for (uint16_t a = 0; a < na; a++) {
         uint32_t pk_pages = fa_atomic_load_u32(&arenas[a].peak_pages);
         if (pk_pages == 0) continue;
+        if (cfg_stats >= 2 && pk_pages < 4U) continue;
         int ins;
-        if (top_n == 15) {
-            if (pk_pages <= fa_atomic_load_u32(&arenas[top[14]].peak_pages)) continue;
-            ins = 14;
+        if (top_n == max_show) {
+            if (pk_pages <= fa_atomic_load_u32(&arenas[top[max_show - 1]].peak_pages)) continue;
+            ins = max_show - 1;
         } else {
             ins = top_n++;
         }
@@ -289,7 +302,7 @@ static void on_exit_stats(int is_process_exit) {
         }
         top[ins] = a;
     }
-    for (int i = 0; i < top_n && pos < (int)sizeof(buf) - 120; i++) {
+    for (int i = 0; i < top_n; i++) {
         Arena *a = &arenas[top[i]];
         double pk_mib   = (double)fa_atomic_load_u32(&a->peak_pages) * 0.0625;
         double live_mib = (double)fa_atomic_load_u32(&a->live_pages) * 0.0625;
@@ -297,18 +310,12 @@ static void on_exit_stats(int is_process_exit) {
         if (exe_base && rel_pc >= (uint64_t)exe_base && rel_pc < (uint64_t)exe_base + (uint64_t)exe_image_size) {
             rel_pc -= (uint64_t)exe_base;
         }
-        int added = snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+        n = snprintf(buf, sizeof(buf),
             "  #%2d slot=%5u B | peak=%6.1f MiB (end=%5.1f MiB) | %s rva=0x%" PRIx64 "\n",
             i + 1, (unsigned)a->slot_size, pk_mib, live_mib,
             a->is_nursery ? "nursery" : "dedic  ", rel_pc);
-        if (added <= 0) break;
-        if (pos + added >= (int)sizeof(buf)) {
-            pos = (int)sizeof(buf) - 1;
-            break;
-        }
-        pos += added;
+        write_stderr_sn(buf, sizeof(buf), n);
     }
-    if (pos > 0) write_stderr_raw(buf, (size_t)pos);
 }
 
 // ============================================================================
@@ -318,7 +325,8 @@ static void on_exit_stats(int is_process_exit) {
 FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
     if (cfg_promote <= 0 || !pc_table) return nursery_arena[bclass];
 
-    uintptr_t bucket_pc = cfg_pc_shift ? (caller >> cfg_pc_shift) : caller;
+    int by_func = (func_arena_table != NULL);
+    uintptr_t bucket_pc = by_func ? caller : (cfg_pc_shift ? (caller >> cfg_pc_shift) : caller);
     uint64_t key = (((uint64_t)(uint32_t)(bclass + 1)) << 48) |
                    ((uint64_t)bucket_pc & 0x0000FFFFFFFFFFFFULL);
     uint64_t h64 = hash64(key);
@@ -367,15 +375,28 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
             uint32_t h = hit_counted
                              ? fa_atomic_load_u32(&pc_table[idx].hits)
                              : (fa_atomic_fetch_add_u32(&pc_table[idx].hits, 1U) + 1U);
-            if (h >= thresh && next_arena < MAX_ARENAS) {
-                uint16_t aid = next_arena;
-                init_arena(aid, (uint8_t)bclass, class_slots[bclass], caller, 0);
-                fa_atomic_store_u16(&next_arena, (uint16_t)(aid + 1U));
-                fa_atomic_store_u16(&pc_table[idx].arena_id, aid);
-                fa_unlock(&pc_lock);
-                tls_pc_cache[tidx].key = key;
-                tls_pc_cache[tidx].arena_id = aid;
-                return aid;
+            if (h >= thresh) {
+                uint16_t aid = 0xFFFFU;
+                uint64_t fkey = 0;
+                // The return address can already belong to the next function, the call cannot
+                const RUNTIME_FUNCTION *rf = by_func ? exe_function_at(caller - 1U) : NULL;
+                if (rf) {
+                    fkey = (((uint64_t)(uint32_t)(bclass + 1)) << 48) | rf->BeginAddress;
+                    aid = func_arena_find(fkey);
+                }
+                if (aid == 0xFFFFU && next_arena < MAX_ARENAS) {
+                    aid = next_arena;
+                    init_arena(aid, (uint8_t)bclass, class_slots[bclass], caller, 0);
+                    if (fkey) func_arena_insert(fkey, aid);
+                    fa_atomic_store_u16(&next_arena, (uint16_t)(aid + 1U));
+                }
+                if (aid != 0xFFFFU) {
+                    fa_atomic_store_u16(&pc_table[idx].arena_id, aid);
+                    fa_unlock(&pc_lock);
+                    tls_pc_cache[tidx].key = key;
+                    tls_pc_cache[tidx].arena_id = aid;
+                    return aid;
+                }
             }
             if (next_arena >= MAX_ARENAS) {
                 fa_atomic_store_u16(&pc_table[idx].arena_id, nursery_arena[bclass]);

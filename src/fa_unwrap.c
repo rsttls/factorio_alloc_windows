@@ -169,17 +169,21 @@ static int looks_like_wrapper_site(uintptr_t pc, uint32_t func_size,
         return (func_size <= 256U);
     }
 
-    // Pattern 2: immediate epilogue (`add rsp, imm8` / `mov r64, [rsp+imm8]` / `pop r64` -> `ret`)
+    // Pattern 2: immediate epilogue (`add rsp, imm8` / `mov r64, [rsp+imm8]` / `pop r64` -> `ret`).
+    // The block stays in rax, code that overwrites rax does not return it.
+    // _realloc_base jumps to its epilogue after it called _malloc_base.
     const uint8_t *ep  = ins;
     const uint8_t *end = ins + func_rem;
+    if (func_rem >= 2U && ep[0] == 0xeb && ep[1] < 0x80) ep += 2 + ep[1]; // jmp rel8
     for (int steps = 0; steps < 8 && ep < end; steps++) {
         if (ep[0] == 0xc3) return 1;
         if (ep + 4 <= end && ep[0] == 0x48 && ep[1] == 0x83 && ep[2] == 0xc4) { // add rsp, imm8
             ep += 4;
         } else if (ep + 5 <= end && (ep[0] == 0x48 || ep[0] == 0x4c) && ep[1] == 0x8b &&
-                   (ep[2] & 0xc7) == 0x44 && ep[3] == 0x24) { // mov r64, [rsp + disp8] (MSVC shadow restore)
+                   (ep[2] & 0xc7) == 0x44 && ep[3] == 0x24 &&
+                   (ep[0] != 0x48 || ep[2] != 0x44)) { // mov r64, [rsp + disp8] (MSVC shadow restore)
             ep += 5;
-        } else if (ep[0] >= 0x58 && ep[0] <= 0x5f && ep[0] != 0x5c) { // pop r64
+        } else if (ep[0] >= 0x59 && ep[0] <= 0x5f && ep[0] != 0x5c) { // pop r64
             ep += 1;
         } else if (ep + 2 <= end && ep[0] == 0x41 && ep[1] >= 0x58 && ep[1] <= 0x5f) { // pop r8..r15
             ep += 2;
@@ -195,13 +199,13 @@ FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
     if (!is_heap_direct && pc_in_exe_text(pc)) {
         const uint8_t *ins = (const uint8_t *)pc;
         uint8_t b0 = ins[0];
-        if (b0 != 0x48 && b0 != 0x4c && b0 != 0x41 && b0 != 0xc3 && (b0 < 0x58 || b0 > 0x5f)) {
+        if (b0 != 0x48 && b0 != 0x4c && b0 != 0x41 && b0 != 0xc3 && b0 != 0xeb && (b0 < 0x59 || b0 > 0x5f)) {
             return 0;
         }
         if (b0 == 0x48) {
             if (!((ins[1] == 0x85 && ins[2] == 0xc0) ||
                   (ins[1] == 0x83 && ins[2] == 0xc4) ||
-                  (ins[1] == 0x8b && (ins[2] & 0xc7) == 0x44))) {
+                  (ins[1] == 0x8b && (ins[2] & 0xc7) == 0x44 && ins[2] != 0x44))) {
                 return 0;
             }
         } else if (b0 == 0x4c) {

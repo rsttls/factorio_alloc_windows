@@ -1,6 +1,58 @@
 // ============================================================================
-// Process Check
+// Exception Directory Lookup, Function Arena Grouping & Process Check
 // ============================================================================
+
+// Exception directory entry of the program that contains pc, or NULL
+static const RUNTIME_FUNCTION *exe_entry_at(uintptr_t pc) {
+    uintptr_t rva = pc - exe_base;
+    if (rva >= exe_image_size) return NULL;
+    uint32_t lo = 0, hi = exe_func_count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (exe_funcs[mid].EndAddress <= rva) lo = mid + 1U;
+        else hi = mid;
+    }
+    return (lo < exe_func_count && exe_funcs[lo].BeginAddress <= rva) ? &exe_funcs[lo] : NULL;
+}
+
+// Entry of the whole function around pc. The compiler can move parts of a function away,
+// their entries are chained to the one of the function.
+static const RUNTIME_FUNCTION *exe_function_at(uintptr_t pc) {
+    const RUNTIME_FUNCTION *rf = exe_entry_at(pc);
+    for (int depth = 0; rf && depth < 64; depth++) {
+        if (rf->UnwindData & 1U) {
+            rf = (const RUNTIME_FUNCTION *)(exe_base + (rf->UnwindData & ~1U));
+            continue;
+        }
+        const FA_UNWIND_INFO *ui = (const FA_UNWIND_INFO *)(exe_base + rf->UnwindData);
+        if (!(ui->Flags & FA_UNW_FLAG_CHAININFO)) break;
+        rf = (const RUNTIME_FUNCTION *)&ui->UnwindCode[(ui->CountOfCodes + 1U) & ~1U];
+    }
+    return rf;
+}
+
+static uint16_t func_arena_find(uint64_t fkey) {
+    uint32_t idx = (uint32_t)(hash64(fkey) & (FUNC_ARENA_SIZE - 1U));
+    for (uint32_t pr = 0; pr < 256U; pr++) {
+        uint64_t k = func_arena_table[idx].key;
+        if (k == fkey) return func_arena_table[idx].arena_id;
+        if (k == 0) return 0xFFFFU;
+        idx = (idx + 1U) & (FUNC_ARENA_SIZE - 1U);
+    }
+    return 0xFFFFU;
+}
+
+static void func_arena_insert(uint64_t fkey, uint16_t aid) {
+    uint32_t idx = (uint32_t)(hash64(fkey) & (FUNC_ARENA_SIZE - 1U));
+    for (uint32_t pr = 0; pr < 256U; pr++) {
+        if (func_arena_table[idx].key == 0) {
+            func_arena_table[idx].key      = fkey;
+            func_arena_table[idx].arena_id = aid;
+            return;
+        }
+        idx = (idx + 1U) & (FUNC_ARENA_SIZE - 1U);
+    }
+}
 
 static int is_target_process(void) {
     if (env_flag("FA_FORCE_INIT", 0)) return 1;

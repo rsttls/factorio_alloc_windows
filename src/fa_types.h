@@ -22,8 +22,8 @@
 //   cached in a 16,384-entry single-word atomic wrap_cache:
 //     * Unwraps MSVC static CRT HeapAlloc <- _malloc_base <- malloc <- operator new
 //       in ~3 ns steady-state with zero hardcoded binary offsets or PDBs
-// - Call-site promotion (up to 8192 arenas) + 256 B PC locality bucketing
-//   (FA_PC_SHIFT=8) + 2 KiB TLS lookaside cache
+// - Call-site promotion (up to 8192 arenas), sites of one function share an
+//   arena (FA_SYM=1, bounds from .pdata) + 2 KiB TLS lookaside cache
 // - Exact binary min-heap per arena + lowest-bit bitmap compaction +
 //   next-fit within the current slab (FA_NEXT_FIT) +
 //   single-slab recycle hysteresis (FA_RECYCLE_HYST=1)
@@ -106,6 +106,7 @@ FA_INLINE void fa_unlock(volatile int32_t *lk) {
 #define MAX_ARENAS        8192
 #define ALIGNED_ARENAS    9                            // 128 B .. 32 KiB power-of-two slots
 #define PC_TABLE_SIZE     131072                       // Power of 2
+#define FUNC_ARENA_SIZE   32768U                       // Power of 2
 #define WRAP_CACHE_SIZE   16384
 #define OS_INIT_CAP       16384U
 #define OS_TOMBSTONE      ((void *)(uintptr_t)1)
@@ -160,6 +161,12 @@ typedef struct {
     volatile uint32_t hits;
     volatile uint16_t arena_id; // 0xFFFF until promoted
 } PcSite;
+
+// Maps a function and size class to the arena that its promoted sites share
+typedef struct {
+    uint64_t key;
+    uint16_t arena_id;
+} FuncArenaEntry;
 
 typedef struct {
     uint64_t key;
@@ -246,6 +253,8 @@ static size_t            exe_image_size;
 static uintptr_t         exe_x_start[4];
 static uintptr_t         exe_x_end[4];
 static int               exe_x_count;
+static const RUNTIME_FUNCTION *exe_funcs;    // exception directory, sorted by address
+static uint32_t          exe_func_count;
 static HANDLE            process_heap;
 
 // Global free 64 KiB page bitmap (bit 1 = free, bit 0 = allocated)
@@ -277,6 +286,7 @@ static uint8_t           size_lut[MAX_LUT_IDX + 1];
 static uint8_t           class_8b = 0xFF;
 
 static PcSite           *pc_table;
+static FuncArenaEntry   *func_arena_table; // accessed under pc_lock
 static volatile int32_t  pc_lock;
 
 static OsAllocEntry     *os_table;
@@ -309,6 +319,7 @@ static int               cfg_a600         = 1;
 static int               cfg_allow_8b     = 0;
 static int               cfg_tight_big    = 0;
 static int               cfg_next_fit     = 1;  // keep filling the previous slab in slot order
+static int               cfg_sym          = 1;  // group promoted sites by the function around them
 static int               cfg_stats        = 0;
 static volatile int32_t  init_state       = 0;
 static volatile int32_t  main_thread_claimed = 0;
@@ -443,6 +454,12 @@ static void write_stderr_raw(const char *s, size_t len) {
         WriteFile(h, s, (DWORD)len, &written, NULL);
     }
     OutputDebugStringA(s);
+}
+
+// Writes one formatted piece, snprintf returned `n` for a buffer of `cap` bytes
+static void write_stderr_sn(const char *buf, size_t cap, int n) {
+    if (n <= 0) return;
+    write_stderr_raw(buf, (size_t)n < cap ? (size_t)n : cap - 1U);
 }
 
 FA_INLINE int meta_bucket(size_t bytes) {

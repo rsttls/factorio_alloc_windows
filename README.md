@@ -73,8 +73,8 @@ Run with `--benchmark-verbose all`, reporting steady-state ticks omitting the fi
    Windows Factorio statically links the MSVC CRT (`/MT`), funneling allocations through `operator new` → `malloc` → `_malloc_base` → `HeapAlloc`. `factorio_alloc_windows` decodes each wrapper's stack frame delta once via `RtlLookupFunctionEntry` (including PGO chained `RUNTIME_FUNCTION`s), verifies return-site epilogue patterns, and bounds-checks against inline TEB stack limits (`NtCurrentTeb()`), caching results in a `16,384`-entry 4-way set-associative `hash64` `wrap_cache` with wrapper-slot pinning (~3 ns steady-state with zero hardcoded offsets or PDBs).
 4. **Zero-Dependency PE IAT Hooker + Drop-In `version.dll` Proxy (Allow-Listed):**
    Patches `factorio.exe` (and already-loaded CRT DLLs) Import Address Tables in `DllMain(DLL_PROCESS_ATTACH)` for both static `/MT` Win32 Heap APIs (`HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`) and dynamic `/MD` UCRT/C++ CRT APIs, safely forwarding pre-hook and private-heap pointers back to Windows. `HeapSize` returns the slot size, which can be larger than the requested size. The `_aligned_*` functions of a dynamic CRT are not replaced, their memory comes from the pool through the `HeapAlloc` of the CRT. Skips pool initialization and IAT hooking completely for non-`factorio*` processes (unless `FA_FORCE_INIT=1`). Compiling with `-DFA_PROXY_VERSION` exports all 17 `version.dll` APIs (lazily loading `%SystemRoot%\System32\version.dll` outside the loader lock) so you can drop `version.dll` straight into `Factorio\bin\x64\` with no injector.
-5. **Call-Site Promotion + 256B PC Locality Bucketing + L1d TLS Cache:**
-   Cold singleton sites (`< 32` allocations) pack tightly into per-class nursery arenas, while high-volume entity constructors, Lua GC pools, and temporary load-time churn sites promote into dedicated type-homogeneous arenas (up to `8,192`), plus dedicated power-of-two aligned arenas (`128 B`–`32 KiB`). Shifting caller PCs by 8 bits (`FA_PC_SHIFT=8`) co-locates paired allocations within the same constructor (such as Left & Right `TransportLine` lanes of a `TransportBelt`) while keeping distinct entity loaders isolated. A 2 KiB TLS lookaside cache prevents mid-tick lookups from polluting L2/L3.
+5. **Call-Site Promotion + Function Grouping + L1d TLS Cache:**
+   Cold singleton sites (`< 32` allocations) pack tightly into per-class nursery arenas, while high-volume entity constructors, Lua GC pools, and temporary load-time churn sites promote into dedicated type-homogeneous arenas (up to `8,192`), plus dedicated power-of-two aligned arenas (`128 B`–`32 KiB`). With `FA_SYM=1` promoted sites of the same size class are grouped by the function around the call. Its bounds come from the exception directory (`.pdata`) that every x64 executable has, so no PDB is needed. This co-locates paired allocations within the same constructor (such as Left & Right `TransportLine` lanes of a `TransportBelt`) while keeping distinct entity loaders isolated. With `FA_SYM=0` caller PCs are shifted by 8 bits (`FA_PC_SHIFT=8`) into 256 B buckets instead. A 2 KiB TLS lookaside cache prevents mid-tick lookups from polluting L2/L3.
 6. **Compact 32-Byte `PageMeta` + Geometric Slabs + Next-Fit + Recycle Hysteresis:**
    `PageMeta` is packed into exactly `32 bytes`. Dedicated arenas grow slabs geometrically from `64 KiB` up to `2 MiB` (`64 KiB` base quantum), always allocating from the lowest physical slab address (exact binary min-heap) and lowest free bitmap bit (`_BitScanForward64` / `__builtin_ctzll`) when switching slabs, while next-fit (`FA_NEXT_FIT=1`) keeps filling the previous slab in slot order so co-created objects stay adjacent. Large transient slabs are recycled immediately when emptied, while single-slab recycle hysteresis (`FA_RECYCLE_HYST=1`) retains the initial slab of tiny `0→1→0` scratch arenas so per-tick pathfinding/signal allocators never thrash `pool_lock`. Freed pages stay in the pool for reuse and do not go back to Windows before the process exits.
 7. **Lock-Free Worker TLS Magazine + 64B / Odd-64B Coloring:**
@@ -173,10 +173,11 @@ All optimal settings are enabled by default. You can override them at runtime fo
 | :--- | :---: | :--- |
 | `FA_POOL_GB` | `0` *(auto)* | Target budget (in GiB, `1`–`128`) of `1 GiB` Huge / `2 MiB` Large Page backing. `0` auto-sizes from available RAM (leaving ≥4 GiB headroom, capped at 60% RAM / 16 GiB) inside a 128 GiB virtual window with seamless `4 KiB` demand-commit overflow; `-1` disables huge/large pages. |
 | `FA_LAZY` | `1` | Materialize `1 GiB` huge/large page slices lazily on demand (`1`) vs. locking `FA_POOL_GB` upfront in `DllMain` (`0`). |
-| `FA_STATS` | `0` | Set to `1` to print `1 GiB`/`2 MiB`/`4 KiB` backing, `meta` usage, `wrap-misses`, and top 15 arenas (with PE RVAs) to `stderr` and `OutputDebugStringA` on exit. |
+| `FA_STATS` | `0` | Set to `1` to print `1 GiB`/`2 MiB`/`4 KiB` backing, `meta` usage, `wrap-misses`, and the top 25 arenas (with PE RVAs) to `stderr` and `OutputDebugStringA` on exit. `2` shows up to 128 arenas with a peak of at least four pool pages. |
 | `FA_UNWRAP` | `1` | Unwrap statically linked CRT/C++ frames (`HeapAlloc` ← `_malloc_base` ← `malloc` ← `operator new`) via `.pdata` (`0` disables). |
 | `FA_PROMOTE` | `32` | Allocations before a `(size_class, caller_pc)` site promotes from nursery to a dedicated arena (`0` disables). |
-| `FA_PC_SHIFT` | `8` | Right-shift caller PC by `N` bits (`8` = 256 B bucket) to co-locate paired constructor allocations (e.g., Left/Right `TransportLine` lanes). |
+| `FA_SYM` | `1` | Group promoted allocations by the function around the call and size class (`0` uses caller PC buckets). |
+| `FA_PC_SHIFT` | `8` | Right-shift caller PC by `N` bits (`8` = 256 B bucket) when `FA_SYM=0` or the executable has no exception directory. |
 | `FA_GEOM_SLAB` | `2` | Geometric slab growth for dedicated arenas: `0` = fixed `64K`/`256K`, `1` = up to `1 MiB`, `2` = up to `2 MiB`. |
 | `FA_FULL_RECYCLE` | `1` | Reclaim 100%-emptied dedicated slabs down to 0 (`1`) vs. keeping 1 cached slab (`0`). |
 | `FA_RECYCLE_HYST` | `1` | Retain the single initial slab of tiny scratch arenas (`peak_pages <= min_slab_pages`) so `0→1→0` scratch sites never thrash `pool_lock`. |
@@ -194,6 +195,10 @@ All optimal settings are enabled by default. You can override them at runtime fo
 | `FA_NEXT_FIT` | `1` | Keep allocating from the slab of the previous allocation, continuing after its slot (`0` restarts from the lowest slab and lowest free slot every time). |
 | `FA_INHERIT_STATS` | `0` | Keep `FA_STATS` set for child processes (`0` clears `FA_STATS` after init so child tools stay quiet). |
 | `FA_FORCE_INIT` | `0` | Set to `1` to force full 128 GiB pool initialization and IAT hooking even for non-`factorio*` process names. |
+
+### Diagnostics
+
+The flags in the report of `FA_STATS=1` show `sym=1(102604 entries)` for function grouping and the number of entries in the exception directory.
 
 ## Factorio 2.0 / 2.1 Space Age Notes
 
