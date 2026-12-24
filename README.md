@@ -80,6 +80,28 @@ Run with `--benchmark-verbose all`, reporting steady-state ticks omitting the fi
 7. **Lock-Free Worker TLS Magazine + 64B / Odd-64B Coloring:**
    Worker threads (`!tls_is_main`) get a lock-free `64 × 16` per-arena TLS magazine (`FA_WTLS=1`, flushed automatically in `DllMain(DLL_THREAD_DETACH)`) for allocations `<= 8,256 B`, eliminating cross-core `Arena` spinlock bouncing during multi-threaded Factorio 2.0 ticks. All size classes `>= 240 B` are 64-byte aligned (`FA_ALIGN64=1`), classes `>= 512 B` use odd multiples of 64 bytes (`FA_ODD64=1`), and even-64B / small (`<= 160 B`) `>= 512 KiB` slabs reserve `4 KiB` of coloring slack (`FA_COLOR_KB=4`, `FA_EVEN_COLOR=1`) to stagger slab bases across all 64 L1d sets.
 
+## Control Behavior Prefetching (`FA_CB_OPT`)
+
+This optional accelerator replaces `ControlBehaviorManager::update` of Factorio 2.x with a batched, three-stage AMAC (Asynchronous Memory Access Chaining) prefetch pipeline. It is off by default, and its effect has not been measured on Windows yet.
+
+No PDB and no fixed addresses are needed. The class is found by its C++ type information (RTTI), and the machine code of its update function is decoded to recover the field offsets and the virtual-table index. Only the entry in the virtual table is replaced, the code of the game stays as it is. The function must also do nothing besides the behavior updates and the finish calls, so a game version that adds other work to it is not replaced. An unknown version keeps the function of the game. Factorio 1.1 has no such class.
+
+- **Batching.** Each worker claims up to `FA_CB_BATCH` behaviors (64 by default) at a time with an atomic increment, reducing contention on the shared index. The original finish routine runs for each claim, and the order of behaviors within a claim stays the same.
+- **Stage 0 (`D1=16`).** Prefetches the behavior at that lookahead distance into the cache.
+- **Stage 1 (`D2=10`).** Reads the behavior's vtable, takes the distance to the start of the object from the type information and prefetches its body. The worker reuses the last lookup across adjacent behaviors and keeps a 128-entry thread-local vtable cache.
+- **Stage 2 (`D3=4`).** Prefetches the connected red and green wire networks for behaviors whose wire layout was decoded.
+
+| `FA_CB_OPT` | Behavior |
+| :---: | :--- |
+| `0` | Original Factorio worker (default). |
+| `1` | Batched prefetching, using temporal `PREFETCHT0` hints for the behavior body. |
+| `2` | Batched prefetching, using non-temporal `PREFETCHNTA` body reads and temporal pointer and network hints. |
+| `3` | Batching alone, a baseline for measuring the effect of prefetching. |
+
+Mode 2 can also replace the last body read hint with a write hint (`PREFETCHW`) at the state of the behavior, which the update writes. This needs a CPU with PRFCHW and a decoded state offset between `0x1c0` and `0x1ff`, at least 64 bytes behind the wire fields. Otherwise the read hint is used. `FA_CB_PREFETCHW=0` disables the write hint.
+
+The lookaheads are ordered `D1 >= D2 >= D3`, other values are clamped. Batches with at most `D1` behaviors skip the pipeline.
+
 ## Prerequisites: Huge & Large Pages (`SeLockMemoryPrivilege`, Recommended)
 
 Without this privilege, `factorio_alloc_windows` automatically falls back to standard `4 KiB` demand-committed pages (still providing call-site arena isolation, 64B/odd-64B anti-aliasing, and lock-free worker TLS). Enabling `SeLockMemoryPrivilege` unlocks **true `1 GiB` Huge Pages** (and `2 MiB` Large Pages), which delivers the largest TLB speedup.
@@ -194,12 +216,27 @@ All optimal settings are enabled by default. You can override them at runtime fo
 | `FA_ALLOW_8B` | `0` | Pack `1..8 B` allocations into `8 B` slots (`0` uses 16-byte-aligned `16 B` slots to match Win64 ABI). |
 | `FA_TIGHT` | `0` | Use uncolored tight slots for `2120 B` (`2128 B`) and `4640 B` (`4640 B`). |
 | `FA_NEXT_FIT` | `1` | Keep allocating from the slab of the previous allocation, continuing after its slot (`0` restarts from the lowest slab and lowest free slot every time). |
+| `FA_CB_OPT` | `0` | Control behavior worker mode (`0`–`3`, see above). |
+| `FA_CB_PREFETCHW` | `1` | Enable the state write hint of mode 2 when supported. |
+| `FA_CB_BATCH` | `64` | Maximum behaviors claimed at a time (clamped to `8`–`128`). |
+| `FA_CB_D1`, `FA_CB_D2`, `FA_CB_D3` | `16`, `10`, `4` | Lookahead distances of the three stages in behaviors. |
 | `FA_INHERIT_STATS` | `0` | Keep `FA_STATS` set for child processes (`0` clears `FA_STATS` after init so child tools stay quiet). |
 | `FA_FORCE_INIT` | `0` | Set to `1` to force full 128 GiB pool initialization and IAT hooking even for non-`factorio*` process names. |
 
 ### Diagnostics
 
-The flags in the report of `FA_STATS=1` show `sym=1(102604 entries)` for function grouping and the number of entries in the exception directory.
+The report of `FA_STATS=1` also shows which settings are in effect:
+
+- `sym=1(102604 entries)` for function grouping and the number of entries in the exception directory.
+- `cb=2(b=64,16/10/4,on=1)` for the control behavior mode, batch and distances, and whether the worker was installed.
+- `cbw=1(state=0x1e0)` when the state write hint is active, with the decoded byte offset.
+- `cbm:beg=0x10,...` with the decoded layout, or `cbm:off` when the update function was not found.
+
+### Differences From the Linux Version
+
+- `FA_HUGE_TEXT` does not exist. Windows cannot move parts of a loaded executable into large pages.
+- `FA_INHERIT` does not exist, there is no `LD_PRELOAD` that child processes could inherit.
+- The Linux game calls `malloc_trim` to give memory back, the Windows game has no such call. `FA_TRIM` does it on its own instead.
 
 ## Factorio 2.0 / 2.1 Space Age Notes
 

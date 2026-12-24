@@ -3,7 +3,7 @@
 
 // ============================================================================
 // Port of factorio_alloc.c (Linux LD_PRELOAD) to Windows x64 (MSVC / Clang-CL /
-// MinGW-w64) with full feature parity:
+// MinGW-w64), all features but FA_HUGE_TEXT:
 // - Unified 128 GiB contiguous virtual window:
 //     * Uses Win10 1903+ / Win11 VirtualAlloc2 placeholders +
 //       MEM_EXTENDED_PARAMETER_NONPAGED_HUGE to lazily back the pool on demand
@@ -28,6 +28,7 @@
 //   next-fit within the current slab (FA_NEXT_FIT) +
 //   single-slab recycle hysteresis (FA_RECYCLE_HYST=1)
 // - Idle 2 MiB chunks of 4 KiB pages go back to Windows (FA_TRIM=1)
+// - Optional prefetching for the control behaviors of Factorio 2.x (FA_CB_OPT)
 // - Lock-free 64 x 16 per-arena TLS magazine for worker threads only
 //   (flushed automatically in DllMain DLL_THREAD_DETACH)
 // - 64B cache-line alignment (>= 240 B) + odd-64B anti-aliasing (>= 512 B) +
@@ -231,6 +232,25 @@ typedef struct {
     OsSlab *slab;
 } OsAllocEntry;
 
+// Layout of ControlBehaviorManager as it was decoded from the program, for FA_CB_OPT
+typedef struct {
+    uintptr_t *slot;            // vtable entry of the update function
+    uintptr_t  finish_addr;
+    uint32_t   begin_off;
+    uint32_t   end_off;
+    uint32_t   tick_off;
+    uint32_t   mt_out_off;
+    uint32_t   mt_stride;
+    uint32_t   atomic_off;
+    uint32_t   vt_idx;
+    int32_t    goocb_delta;
+    uint32_t   goocb_red_off;
+    uint32_t   goocb_grn_off;
+    uint32_t   goocb_state_off; // optional prefetch target only, zero if unknown
+    int        valid;
+    int        goocb_valid;
+} FaCbmInfo;
+
 static uint8_t          *pool_base;
 static volatile uint64_t pool_size;
 static volatile uint64_t pool_large_bytes;
@@ -297,6 +317,10 @@ static PcSite           *pc_table;
 static FuncArenaEntry   *func_arena_table; // accessed under pc_lock
 static volatile int32_t  pc_lock;
 
+static FaCbmInfo         fa_cbm;
+static int               cb_detour_active;
+static int               cb_write_active;
+
 static OsAllocEntry     *os_table;
 static uint32_t          os_cap;
 static volatile uint32_t os_count;
@@ -329,6 +353,12 @@ static int               cfg_tight_big    = 0;
 static int               cfg_next_fit     = 1;  // keep filling the previous slab in slot order
 static int               cfg_sym          = 1;  // group promoted sites by the function around them
 static int               cfg_trim         = 1;  // give idle 4 KiB pages back to Windows
+static int               cfg_cb_opt       = 0;  // 0=off, 1=prefetch T0, 2=prefetch NTA+T0, 3=batches only
+static int               cfg_cb_prefetchw = 1;  // mode 2 state hint, subject to CPU and layout checks
+static int               cfg_cb_batch     = 64; // 8..128
+static int               cfg_cb_d1        = 16;
+static int               cfg_cb_d2        = 10;
+static int               cfg_cb_d3        = 4;
 static int               cfg_stats        = 0;
 static volatile int32_t  init_state       = 0;
 static volatile int32_t  main_thread_claimed = 0;
@@ -545,5 +575,6 @@ static void meta_free(void *p, size_t bytes) {
 }
 
 static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageMeta *pm);
+static void patch_iat_entry(void **slot, void *replacement, void **save_orig);
 
 #endif

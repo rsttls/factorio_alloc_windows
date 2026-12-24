@@ -113,6 +113,8 @@
 #include "src/fa_unwrap.c"
 #include "src/fa_sym.c"
 #include "src/fa_pool.c"
+#include "src/fa_factorio.c"
+#include "src/fa_cb.c"
 #include "src/fa_alloc.c"
 #include "src/fa_hooks.c"
 #include "src/fa_dll.c"

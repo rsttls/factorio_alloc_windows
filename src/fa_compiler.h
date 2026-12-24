@@ -12,10 +12,12 @@
   #define FA_PAUSE()       _mm_pause()
   #define FA_EXPORT        __declspec(dllexport)
   #define FA_HOOK_FN       FA_NOINLINE
+  #define FA_WORKER_FN     FA_NOINLINE
 #else
   // GCC inlines nothing that may use AVX into the hooks, which are built without it
   #define FA_INLINE        static inline __attribute__((always_inline, target("no-avx")))
   #define FA_NOINLINE      __attribute__((noinline))
+  #define FA_WORKER_FN     __attribute__((noinline, target("no-avx")))
   #define FA_ALIGNED(n)    __attribute__((aligned(n)))
   #define FA_LIKELY(x)     __builtin_expect(!!(x), 1)
   #define FA_UNLIKELY(x)   __builtin_expect(!!(x), 0)
@@ -208,6 +210,50 @@ FA_INLINE uint64_t fa_atomic_fetch_add_u64(volatile uint64_t *p, uint64_t add) {
     return (uint64_t)_InterlockedExchangeAdd64((volatile long long *)p, (long long)add);
 #else
     return __atomic_fetch_add(p, add, __ATOMIC_RELAXED);
+#endif
+}
+
+static int fa_has_prefetchw(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuid(r, (int)0x80000000U);
+    if ((uint32_t)r[0] < 0x80000001U) return 0;
+    __cpuid(r, (int)0x80000001U);
+    return (r[2] >> 8) & 1;
+#else
+    uint32_t a = 0x80000000U, b, c = 0, d;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (a < 0x80000001U) return 0;
+    a = 0x80000001U;
+    c = 0;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return (int)((c >> 8) & 1U);
+#endif
+}
+
+// Only used after the check above
+FA_INLINE void fa_prefetch_write(const void *p) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _m_prefetchw(p);
+#else
+    // A portable build can turn the builtin into a read
+    __asm__ volatile ("prefetchw %0" : : "m"(*(const char *)p));
+#endif
+}
+
+FA_INLINE void fa_prefetch_t0(const void *p) {
+#ifdef _MSC_VER
+    _mm_prefetch((const char *)p, _MM_HINT_T0);
+#else
+    __builtin_prefetch(p, 0, 3);
+#endif
+}
+
+FA_INLINE void fa_prefetch_nta(const void *p) {
+#ifdef _MSC_VER
+    _mm_prefetch((const char *)p, _MM_HINT_NTA);
+#else
+    __builtin_prefetch(p, 0, 0);
 #endif
 }
 

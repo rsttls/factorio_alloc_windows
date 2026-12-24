@@ -82,7 +82,22 @@ static void ensure_init(void) {
         cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
         cfg_sym          = env_flag("FA_SYM",          1);
         cfg_trim         = env_flag("FA_TRIM",         1);
+        cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT", 0) : 0;
+        cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
+        cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);
+        cfg_cb_d1        = env_flag("FA_CB_D1",        16);
+        cfg_cb_d2        = env_flag("FA_CB_D2",        10);
+        cfg_cb_d3        = env_flag("FA_CB_D3",        4);
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
+
+        if (cfg_cb_opt < 0 || cfg_cb_opt > 3) cfg_cb_opt = 0;
+        if (cfg_cb_batch < 8) cfg_cb_batch = 8;
+        if (cfg_cb_batch > 128) cfg_cb_batch = 128;
+        if (cfg_cb_d1 < 0) cfg_cb_d1 = 0;
+        if (cfg_cb_d2 < 0) cfg_cb_d2 = 0;
+        if (cfg_cb_d3 < 0) cfg_cb_d3 = 0;
+        if (cfg_cb_d2 > cfg_cb_d1) cfg_cb_d2 = cfg_cb_d1;
+        if (cfg_cb_d3 > cfg_cb_d2) cfg_cb_d3 = cfg_cb_d2;
 
         if (cfg_pc_shift < 0) cfg_pc_shift = 0;
         if (cfg_pc_shift > 16) cfg_pc_shift = 16;
@@ -269,7 +284,8 @@ static void on_exit_stats(int is_process_exit) {
     int n = snprintf(buf, sizeof(buf),
         "\n[FA-WIN] 1GiB HugePages: %.2f GiB | 2MiB LargePages: %.2f GiB | 4KiB committed: %.2f GiB / %.1f GiB virtual\n"
         "[FA-WIN] peak-live: %.1f MiB | high-water: %.1f MiB | meta: %.1f MiB | arenas: %u/%u | wrap-misses: %u | "
-        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d sym=%d(%u entries) trim=%d\n",
+        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d sym=%d(%u entries) trim=%d "
+        "cb=%d(b=%d,%d/%d/%d,on=%d) cbw=%d(state=0x%x)\n",
         (double)h1g / (1024.0 * 1024.0 * 1024.0),
         (double)l2m / (1024.0 * 1024.0 * 1024.0),
         (double)c4k / (1024.0 * 1024.0 * 1024.0),
@@ -281,8 +297,23 @@ static void on_exit_stats(int is_process_exit) {
         (unsigned)fa_atomic_load_u32(&stat_wrap_misses),
         cfg_lazy, cfg_align64, cfg_odd64, cfg_pc_shift, cfg_color_kb,
         cfg_even_color, cfg_recycle_hyst, cfg_wtls, cfg_next_fit,
-        cfg_sym, func_arena_table ? (unsigned)exe_func_count : 0U, cfg_trim);
+        cfg_sym, func_arena_table ? (unsigned)exe_func_count : 0U, cfg_trim,
+        cfg_cb_opt, cfg_cb_batch, cfg_cb_d1, cfg_cb_d2, cfg_cb_d3, cb_detour_active,
+        cb_write_active, (unsigned)fa_cbm.goocb_state_off);
     write_stderr_sn(buf, sizeof(buf), n);
+    if (cfg_cb_opt && fa_cbm.valid) {
+        n = snprintf(buf, sizeof(buf),
+            "[FA-WIN] cbm:beg=0x%x,end=0x%x,tk=0x%x,mt=0x%x/0x%x,atm=0x%x,vt=%u,goocb=%d(0x%x/0x%x)\n",
+            (unsigned)fa_cbm.begin_off, (unsigned)fa_cbm.end_off, (unsigned)fa_cbm.tick_off,
+            (unsigned)fa_cbm.mt_out_off, (unsigned)fa_cbm.mt_stride, (unsigned)fa_cbm.atomic_off,
+            (unsigned)fa_cbm.vt_idx, (int)fa_cbm.goocb_delta,
+            (unsigned)fa_cbm.goocb_red_off, (unsigned)fa_cbm.goocb_grn_off);
+        write_stderr_sn(buf, sizeof(buf), n);
+    } else if (cfg_cb_opt) {
+        n = snprintf(buf, sizeof(buf), "[FA-WIN] cbm:off\n");
+        write_stderr_sn(buf, sizeof(buf), n);
+    }
+
     int max_show = (cfg_stats >= 2) ? 128 : 25;
     uint16_t top[128];
     int top_n = 0;

@@ -390,4 +390,5 @@ static void install_process_hooks(void) {
             if (hm) hook_module_iat(hm, allocs);
         }
     }
+    install_cbm_worker();
 }

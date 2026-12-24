@@ -31,6 +31,13 @@ static const RUNTIME_FUNCTION *exe_function_at(uintptr_t pc) {
     return rf;
 }
 
+// Size of the function that starts at `fn`, zero if it does not start there
+static uint32_t exe_function_size(uintptr_t fn) {
+    const RUNTIME_FUNCTION *rf = exe_entry_at(fn);
+    if (!rf || exe_base + rf->BeginAddress != fn || exe_function_at(fn) != rf) return 0;
+    return rf->EndAddress - rf->BeginAddress;
+}
+
 static uint16_t func_arena_find(uint64_t fkey) {
     uint32_t idx = (uint32_t)(hash64(fkey) & (FUNC_ARENA_SIZE - 1U));
     for (uint32_t pr = 0; pr < 256U; pr++) {
