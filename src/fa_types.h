@@ -27,6 +27,7 @@
 // - Exact binary min-heap per arena + lowest-bit bitmap compaction +
 //   next-fit within the current slab (FA_NEXT_FIT) +
 //   single-slab recycle hysteresis (FA_RECYCLE_HYST=1)
+// - Idle 2 MiB chunks of 4 KiB pages go back to Windows (FA_TRIM=1)
 // - Lock-free 64 x 16 per-arena TLS magazine for worker threads only
 //   (flushed automatically in DllMain DLL_THREAD_DETACH)
 // - 64B cache-line alignment (>= 240 B) + odd-64B anti-aliasing (>= 512 B) +
@@ -100,6 +101,10 @@ FA_INLINE void fa_unlock(volatile int32_t *lk) {
 #define COMMIT_PAGES_SHIFT (COMMIT_CHUNK_SHIFT - PAGE_SHIFT) // 5 (32 base pages / 2 MiB)
 #define MAX_COMMIT_CHUNKS  ((MAX_POOL_GB << 30) >> COMMIT_CHUNK_SHIFT) // 65,536 chunks
 #define COMMIT_BM_WORDS    (MAX_COMMIT_CHUNKS / 64)    // 1,024 words (8 KiB)
+
+#define TRIM_WINDOW_CHUNKS 8U                          // 16 MiB per hold of the locks
+#define TRIM_MIN_PAGES     4096U                       // 256 MiB
+#define TRIM_STEP_PAGES    256U                        // 16 MiB
 
 #define MAX_CLASSES       128
 #define MAX_LUT_IDX       2053                         // (32832 + 15) >> 4
@@ -261,6 +266,9 @@ static HANDLE            process_heap;
 static uint64_t          page_bm_l2[PAGE_BM_WORDS];
 static uint64_t          page_bm_l1[PAGE_BM_L1_WORDS];
 static volatile uint64_t commit_bm[COMMIT_BM_WORDS];
+static uint64_t          small_commit_bm[COMMIT_BM_WORDS]; // chunks of 4 KiB pages, protected by huge_lock
+static uint32_t          pool_trim_peak; // most live pages since the last trim, protected by pool_lock
+static uint32_t          pool_trim_last; // live pages at the last trim, plus one
 static volatile uint32_t large_color_seq;
 
 // Metadata bump pool (16 MiB 2 MiB-large-page prefix + 128 MiB reserved overflow) + size-segregated free lists
@@ -320,6 +328,7 @@ static int               cfg_allow_8b     = 0;
 static int               cfg_tight_big    = 0;
 static int               cfg_next_fit     = 1;  // keep filling the previous slab in slot order
 static int               cfg_sym          = 1;  // group promoted sites by the function around them
+static int               cfg_trim         = 1;  // give idle 4 KiB pages back to Windows
 static int               cfg_stats        = 0;
 static volatile int32_t  init_state       = 0;
 static volatile int32_t  main_thread_claimed = 0;

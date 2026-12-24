@@ -81,6 +81,7 @@ static void ensure_init(void) {
         cfg_tight_big    = env_flag("FA_TIGHT",        0);
         cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
         cfg_sym          = env_flag("FA_SYM",          1);
+        cfg_trim         = env_flag("FA_TRIM",         1);
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
 
         if (cfg_pc_shift < 0) cfg_pc_shift = 0;
@@ -268,7 +269,7 @@ static void on_exit_stats(int is_process_exit) {
     int n = snprintf(buf, sizeof(buf),
         "\n[FA-WIN] 1GiB HugePages: %.2f GiB | 2MiB LargePages: %.2f GiB | 4KiB committed: %.2f GiB / %.1f GiB virtual\n"
         "[FA-WIN] peak-live: %.1f MiB | high-water: %.1f MiB | meta: %.1f MiB | arenas: %u/%u | wrap-misses: %u | "
-        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d sym=%d(%u entries)\n",
+        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d sym=%d(%u entries) trim=%d\n",
         (double)h1g / (1024.0 * 1024.0 * 1024.0),
         (double)l2m / (1024.0 * 1024.0 * 1024.0),
         (double)c4k / (1024.0 * 1024.0 * 1024.0),
@@ -280,7 +281,7 @@ static void on_exit_stats(int is_process_exit) {
         (unsigned)fa_atomic_load_u32(&stat_wrap_misses),
         cfg_lazy, cfg_align64, cfg_odd64, cfg_pc_shift, cfg_color_kb,
         cfg_even_color, cfg_recycle_hyst, cfg_wtls, cfg_next_fit,
-        cfg_sym, func_arena_table ? (unsigned)exe_func_count : 0U);
+        cfg_sym, func_arena_table ? (unsigned)exe_func_count : 0U, cfg_trim);
     write_stderr_sn(buf, sizeof(buf), n);
     int max_show = (cfg_stats >= 2) ? 128 : 25;
     uint16_t top[128];
@@ -743,6 +744,42 @@ static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageM
     }
 }
 
+// Keeps a block of a worker in its magazine, returns 0 when there is no room.
+// Not inlined, the main thread frees with less register saving that way.
+FA_NOINLINE static int wtls_free(void *p, uintptr_t off, uint32_t head, PageMeta *pm) {
+    if (FA_UNLIKELY(fa_atomic_load_u8(&pm->kind) != KIND_SLAB_HEAD)) abort();
+    uint16_t aid = fa_atomic_load_u16(&pm->arena_id);
+    if (FA_UNLIKELY(aid >= MAX_ARENAS)) abort();
+    uint32_t ssz = arenas[aid].slot_size;
+    if (ssz > 8256U) return 0;
+    WtlsCache *wc = wtls_get_or_init();
+    if (FA_UNLIKELY(wc == NULL)) return 0;
+
+    uintptr_t slab_data_off = ((uintptr_t)head << PAGE_SHIFT) + pm->base_bias;
+    if (FA_UNLIKELY(off < slab_data_off)) abort();
+    uintptr_t coff = off - slab_data_off;
+    uint32_t slot = (uint32_t)(((uint64_t)coff * arenas[aid].magic_mul) >> 40);
+    if (FA_UNLIKELY(slot >= pm->num_slots || (size_t)slot * ssz != coff)) abort();
+    // Another thread freed this slot already, two owners would get it
+    uint64_t *bm = (uint64_t *)(uintptr_t)fa_atomic_load_u64((volatile uint64_t *)&pm->bm);
+    if (FA_UNLIKELY(!bm || (fa_atomic_load_u64(&bm[slot >> 6]) & (1ULL << (slot & 63U))) != 0)) abort();
+
+    WtlsBucket *bk = &wc->b[aid & (WTLS_BUCKETS - 1)];
+    if (bk->count == 0) {
+        bk->arena_id = aid;
+        bk->ptrs[0]  = p;
+        bk->count    = 1;
+        return 1;
+    }
+    if (bk->arena_id != aid) return 0;
+    for (uint16_t j = 0; j < bk->count; j++) {
+        if (FA_UNLIKELY(bk->ptrs[j] == p)) abort();
+    }
+    if (bk->count >= WTLS_DEPTH) return 0;
+    bk->ptrs[bk->count++] = p;
+    return 1;
+}
+
 // Returns 1 if `p` belonged to factorio_alloc and was freed; 0 if `p` belongs to Windows/CRT heap
 FA_INLINE int try_dispatch_free(void *p) {
     if (!p) return 1;
@@ -755,48 +792,7 @@ FA_INLINE int try_dispatch_free(void *p) {
         if (FA_LIKELY(pkind == KIND_SLAB_HEAD || pkind == KIND_SLAB_TAIL)) {
             uint32_t head = page_metas[pidx].head_page;
             PageMeta *pm  = &page_metas[head];
-            if (FA_UNLIKELY(cfg_wtls && !tls_is_main)) {
-                if (FA_UNLIKELY(fa_atomic_load_u8(&pm->kind) != KIND_SLAB_HEAD)) {
-                    abort();
-                }
-                uint16_t aid = fa_atomic_load_u16(&pm->arena_id);
-                if (FA_UNLIKELY(aid >= MAX_ARENAS)) abort();
-                uint32_t ssz = arenas[aid].slot_size;
-                if (ssz <= 8256U) {
-                    WtlsCache *wc = wtls_get_or_init();
-                    if (FA_LIKELY(wc != NULL)) {
-                        uintptr_t slab_data_off = ((uintptr_t)head << PAGE_SHIFT) + pm->base_bias;
-                        if (FA_UNLIKELY(off < slab_data_off)) {
-                            abort();
-                        }
-                        uintptr_t coff = off - slab_data_off;
-                        uint32_t slot = (uint32_t)(((uint64_t)coff * arenas[aid].magic_mul) >> 40);
-                        if (FA_UNLIKELY(slot >= pm->num_slots || (size_t)slot * ssz != coff)) {
-                            abort();
-                        }
-                        uint64_t *bm = (uint64_t *)(uintptr_t)fa_atomic_load_u64((volatile uint64_t *)&pm->bm);
-                        if (FA_UNLIKELY(!bm || (fa_atomic_load_u64(&bm[slot >> 6]) & (1ULL << (slot & 63U))) != 0)) {
-                            abort();
-                        }
-                        WtlsBucket *bk = &wc->b[aid & (WTLS_BUCKETS - 1)];
-                        if (bk->count == 0) {
-                            bk->arena_id = aid;
-                            bk->ptrs[0]  = p;
-                            bk->count    = 1;
-                            return 1;
-                        }
-                        if (bk->arena_id == aid) {
-                            for (uint16_t j = 0; j < bk->count; j++) {
-                                if (FA_UNLIKELY(bk->ptrs[j] == p)) abort();
-                            }
-                            if (bk->count < WTLS_DEPTH) {
-                                bk->ptrs[bk->count++] = p;
-                                return 1;
-                            }
-                        }
-                    }
-                }
-            }
+            if (FA_UNLIKELY(cfg_wtls && !tls_is_main) && wtls_free(p, off, head, pm)) return 1;
             arena_free_direct(off, pidx, head, pm);
             return 1;
         }

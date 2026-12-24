@@ -348,6 +348,7 @@ static int ensure_pages_committed(uint32_t p, uint32_t npages) {
                 return 0;
             }
             fa_atomic_store_u64(&commit_bm[cw], w | cb);
+            if (csz == COMMIT_CHUNK_BYTES) small_commit_bm[cw] |= cb;
             fa_atomic_fetch_add_u64(&pool_4k_commit_bytes, csz);
         }
     }
@@ -380,6 +381,7 @@ retry_alloc:;
             uint32_t lp = pool_live_pages + 1U;
             fa_atomic_store_u32(&pool_live_pages, lp);
             if (lp > pool_peak_pages) fa_atomic_store_u32(&pool_peak_pages, lp);
+            if (lp > pool_trim_peak) pool_trim_peak = lp;
             alloc_p = p;
             fresh = (p >= prev_hw);
             fa_unlock(&pool_lock);
@@ -432,6 +434,7 @@ retry_alloc:;
             uint32_t lp = pool_live_pages + npages;
             fa_atomic_store_u32(&pool_live_pages, lp);
             if (lp > pool_peak_pages) fa_atomic_store_u32(&pool_peak_pages, lp);
+            if (lp > pool_trim_peak) pool_trim_peak = lp;
             alloc_p = p;
             fresh = (p >= prev_hw);
             fa_unlock(&pool_lock);
@@ -464,14 +467,57 @@ got_pages:
     return (int32_t)alloc_p;
 }
 
+// Gives idle 2 MiB chunks back to Windows. Large pages stay, they cannot be decommitted.
+static void pool_trim(void) {
+    DWORD saved_err = GetLastError();
+    uint32_t c = 0;
+    int more = 1;
+    while (more && fa_lock(&huge_lock)) {
+        if (!fa_lock(&pool_lock)) {
+            fa_unlock(&huge_lock);
+            break;
+        }
+        uint32_t end = (pool_high_water + 31U) >> 5;
+        for (uint32_t left = TRIM_WINDOW_CHUNKS; c < end && left > 0; c++) {
+            uint64_t bit = 1ULL << (c & 63U);
+            if ((small_commit_bm[c >> 6] & bit) == 0) continue;
+            if ((uint32_t)(page_bm_l2[c >> 1] >> ((c & 1U) << 5)) != 0xFFFFFFFFU) continue;
+            left--;
+            if (!VirtualFree(pool_base + ((size_t)c << COMMIT_CHUNK_SHIFT), COMMIT_CHUNK_BYTES, MEM_DECOMMIT)) continue;
+            small_commit_bm[c >> 6] &= ~bit;
+            fa_atomic_store_u64(&commit_bm[c >> 6], fa_atomic_load_u64(&commit_bm[c >> 6]) & ~bit);
+            fa_atomic_fetch_add_u64(&pool_4k_commit_bytes, 0ULL - COMMIT_CHUNK_BYTES);
+        }
+        more = (c < end);
+        fa_unlock(&pool_lock);
+        fa_unlock(&huge_lock);
+    }
+    SetLastError(saved_err);
+}
+
+// Must be called with pool_lock held. Returns 1 when idle pages should go back to Windows.
+// That is after half of the live pages were freed, and again after every further eighth
+// until the number of live pages grows.
+FA_INLINE int pool_drop_live(uint32_t npages) {
+    if (pool_live_pages >= npages) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - npages);
+    uint32_t live = pool_live_pages, peak = pool_trim_peak;
+    if (!cfg_trim || peak - live < TRIM_STEP_PAGES) return 0;
+    int falling = (pool_trim_last != 0 && peak < pool_trim_last + TRIM_STEP_PAGES);
+    if (falling ? peak - live < peak / 8U : (live > peak / 2U || peak - live < TRIM_MIN_PAGES)) return 0;
+    pool_trim_peak = live;
+    pool_trim_last = live + 1U;
+    return 1;
+}
+
 static void pool_free_pages(uint32_t start_page, uint32_t npages) {
     if (!fa_lock(&pool_lock)) return;
     for (uint32_t k = 0; k < npages; k++) {
         fa_atomic_store_u8(&page_metas[start_page + k].kind, KIND_FREE);
     }
     page_bm_set_range(start_page, npages);
-    if (pool_live_pages >= npages) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - npages);
+    int trim = pool_drop_live(npages);
     fa_unlock(&pool_lock);
+    if (FA_UNLIKELY(trim)) pool_trim();
 }
 
 static void pool_free_large(uint32_t head) {
@@ -486,8 +532,9 @@ static void pool_free_large(uint32_t head) {
         fa_atomic_store_u8(&page_metas[head + k].kind, KIND_FREE);
     }
     page_bm_set_range(head, npages);
-    if (pool_live_pages >= npages) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - npages);
+    int trim = pool_drop_live(npages);
     fa_unlock(&pool_lock);
+    if (FA_UNLIKELY(trim)) pool_trim();
 }
 
 // Returns the unused tail pages of a large span to the pool, and its new usable size
@@ -502,8 +549,9 @@ static size_t pool_shrink_large(uint32_t head, size_t size) {
         }
         pm->free_count = keep;
         page_bm_set_range(head + keep, drop);
-        if (pool_live_pages >= drop) fa_atomic_store_u32(&pool_live_pages, pool_live_pages - drop);
+        int trim = pool_drop_live(drop);
         fa_unlock(&pool_lock);
+        if (FA_UNLIKELY(trim)) pool_trim();
     }
     return ((size_t)pm->free_count << PAGE_SHIFT) - pm->base_bias;
 }
