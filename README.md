@@ -141,6 +141,17 @@ Omit `-DFA_PROXY_VERSION`:
 cl /O2 /GL /MT /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
 ```
 
+### Make
+With MinGW-w64 and GNU Make one command builds both libraries, in an MSYS2 shell on Windows or on Linux:
+```bash
+make            # version.dll and factorio_alloc.dll, optimized for the build machine
+make portable   # the same in portable/, targeting x86-64-v3
+```
+The native build uses `-march=native`. For another CPU, use the portable build or set `PORTABLE_ARCH` to a compatible architecture (for example `x86-64`).
+
+### Source Layout
+The source modules in `src/` are compiled through `factorio_alloc_windows.c`, so every command above names only this file. A module with the same name as in the Linux project holds the same parts. Only the Windows version has `fa_compiler.h` for the differences between the compilers, `fa_hooks.c` for the import table hooks and `fa_dll.c` for the exports of the DLL.
+
 ## Usage
 
 ### Standalone / Steam Factorio

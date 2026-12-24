@@ -1,0 +1,214 @@
+#ifndef FA_COMPILER_H
+#define FA_COMPILER_H
+
+// Compiler portability macros (MSVC vs Clang-CL vs MinGW-w64 GCC)
+#ifdef _MSC_VER
+  #define FA_INLINE        static __forceinline
+  #define FA_NOINLINE      __declspec(noinline)
+  #define FA_ALIGNED(n)    __declspec(align(n))
+  #define FA_TLS           __declspec(thread)
+  #define FA_LIKELY(x)     (x)
+  #define FA_UNLIKELY(x)   (x)
+  #define FA_PAUSE()       _mm_pause()
+  #define FA_EXPORT        __declspec(dllexport)
+  #define FA_HOOK_FN       FA_NOINLINE
+#else
+  // GCC inlines nothing that may use AVX into the hooks, which are built without it
+  #define FA_INLINE        static inline __attribute__((always_inline, target("no-avx")))
+  #define FA_NOINLINE      __attribute__((noinline))
+  #define FA_ALIGNED(n)    __attribute__((aligned(n)))
+  #define FA_LIKELY(x)     __builtin_expect(!!(x), 1)
+  #define FA_UNLIKELY(x)   __builtin_expect(!!(x), 0)
+  #define FA_PAUSE()       __builtin_ia32_pause()
+  #define FA_EXPORT        __declspec(dllexport)
+  #if defined(__GNUC__) && !defined(__clang__)
+    #define FA_HOOK_FN     FA_NOINLINE __attribute__((optimize("no-omit-frame-pointer"), target("no-avx")))
+    // Before version 16 GCC gets __thread variables from calloc, and calloc ends in the hooks.
+    // This reads the TLS block of the loader directly, like the code of the other compilers.
+    #define FA_TLS         __attribute__((section(".tls$"), used))
+    #define FA_TLS_GET(v)  (*(__typeof__(v) *)(fa_tls_block() + (uintptr_t)&(v) - \
+                                               (uintptr_t)_tls_used.StartAddressOfRawData))
+    extern ULONG _tls_index;
+    extern const IMAGE_TLS_DIRECTORY64 _tls_used;
+    FA_INLINE uintptr_t fa_tls_block(void) {
+        uintptr_t block;
+        __asm__("movq %%gs:0x58, %0\n\tmovq (%0,%1,8), %0" : "=&r"(block) : "r"((uintptr_t)_tls_index));
+        return block;
+    }
+  #else
+    #define FA_HOOK_FN     FA_NOINLINE __attribute__((target("no-avx")))
+    #define FA_TLS         __thread
+  #endif
+#endif
+
+#define FA_STATIC_ASSERT(cond, name) typedef char fa_static_assert_##name[(cond) ? 1 : -1]
+
+// ============================================================================
+// Portable Atomic & Bit-Scan Primitives (x86_64 TSO)
+// ============================================================================
+FA_INLINE uint32_t fa_ctz64(uint64_t x) {
+#ifdef _MSC_VER
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (uint32_t)idx;
+#else
+    return (uint32_t)__builtin_ctzll(x);
+#endif
+}
+
+FA_INLINE uint32_t fa_clz64(uint64_t x) {
+#ifdef _MSC_VER
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return 63U - (uint32_t)idx;
+#else
+    return (uint32_t)__builtin_clzll(x);
+#endif
+}
+
+FA_INLINE uint8_t fa_atomic_load_u8(volatile uint8_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    uint8_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_INLINE void fa_atomic_store_u8(volatile uint8_t *p, uint8_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_INLINE int32_t fa_atomic_load_i32(volatile int32_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    int32_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_INLINE int32_t fa_atomic_load_i32_relaxed(volatile int32_t *p) {
+#ifdef _MSC_VER
+    return *p;
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+FA_INLINE void fa_atomic_store_i32(volatile int32_t *p, int32_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_INLINE int32_t fa_atomic_xchg_i32(volatile int32_t *p, int32_t v) {
+#ifdef _MSC_VER
+    return (int32_t)_InterlockedExchange((volatile long *)p, (long)v);
+#else
+    return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
+#endif
+}
+
+FA_INLINE int fa_atomic_cas_i32(volatile int32_t *p, int32_t expected, int32_t desired) {
+#ifdef _MSC_VER
+    return _InterlockedCompareExchange((volatile long *)p, (long)desired, (long)expected) == (long)expected;
+#else
+    return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_INLINE uint16_t fa_atomic_load_u16(volatile uint16_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    uint16_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_INLINE void fa_atomic_store_u16(volatile uint16_t *p, uint16_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_INLINE uint32_t fa_atomic_load_u32(volatile uint32_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    uint32_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_INLINE void fa_atomic_store_u32(volatile uint32_t *p, uint32_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_INLINE uint32_t fa_atomic_fetch_add_u32(volatile uint32_t *p, uint32_t add) {
+#ifdef _MSC_VER
+    return (uint32_t)_InterlockedExchangeAdd((volatile long *)p, (long)add);
+#else
+    return __atomic_fetch_add(p, add, __ATOMIC_RELAXED);
+#endif
+}
+
+FA_INLINE uint64_t fa_atomic_load_u64(volatile uint64_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    uint64_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+FA_INLINE void fa_atomic_store_u64(volatile uint64_t *p, uint64_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+FA_INLINE uint64_t fa_atomic_fetch_add_u64(volatile uint64_t *p, uint64_t add) {
+#ifdef _MSC_VER
+    return (uint64_t)_InterlockedExchangeAdd64((volatile long long *)p, (long long)add);
+#else
+    return __atomic_fetch_add(p, add, __ATOMIC_RELAXED);
+#endif
+}
+
+#endif
