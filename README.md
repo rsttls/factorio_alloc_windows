@@ -171,6 +171,9 @@ make portable   # the same in portable/, targeting x86-64-v3
 ```
 The native build uses `-march=native`. For another CPU, use the portable build or set `PORTABLE_ARCH` to a compatible architecture (for example `x86-64`).
 
+### Tests
+`make test` builds the test suite and runs it in about half a minute. See [tests/README.md](tests/README.md) for the requirements, MSVC and additional suites.
+
 ### Source Layout
 The source modules in `src/` are compiled through `factorio_alloc_windows.c`, so every command above names only this file. A module with the same name as in the Linux project holds the same parts. Only the Windows version has `fa_compiler.h` for the differences between the compilers, `fa_hooks.c` for the import table hooks and `fa_dll.c` for the exports of the DLL.
 

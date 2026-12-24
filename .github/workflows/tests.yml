@@ -1,0 +1,45 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [msvc, mingw]
+        suite: [quick, full, matrix]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSVC
+        if: matrix.compiler == 'msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build with MSVC
+        if: matrix.compiler == 'msvc'
+        shell: cmd
+        run: call tests\build.cmd
+      - name: Build with MinGW-w64
+        if: matrix.compiler == 'mingw'
+        shell: bash
+        run: |
+          make CC=gcc
+          make CC=gcc portable
+          make -C tests CC=gcc -j"$(nproc)"
+      - name: Run
+        shell: bash
+        run: bash tests/run.sh ${{ matrix.suite }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-${{ matrix.compiler }}-${{ matrix.suite }}
+          path: tests/build/logs

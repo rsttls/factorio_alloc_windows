@@ -11,7 +11,7 @@ PORTABLE_ARCH    ?= x86-64-v3
 PORTABLE_TARGETS := $(addprefix portable/,$(TARGETS))
 PORTABLE_CFLAGS  := -O3 -march=$(PORTABLE_ARCH) -Wall -Wextra -Werror
 
-.PHONY: all portable clean
+.PHONY: all portable test clean
 all: $(TARGETS)
 
 version.dll portable/version.dll: FA_FLAGS += -DFA_PROXY_VERSION
@@ -26,6 +26,10 @@ $(PORTABLE_TARGETS): $(SRCS)
 	mkdir -p portable
 	$(CC) $(PORTABLE_CFLAGS) $(FA_FLAGS) factorio_alloc_windows.c -o $@
 
+test:
+	$(MAKE) -C tests test
+
 clean:
 	rm -f $(TARGETS)
 	rm -rf portable
+	$(MAKE) -C tests clean

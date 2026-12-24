@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# factorio_alloc_windows test runner, see README.md
+set -u
+cd "$(dirname "$0")"
+B=build
+MODE=${1:-quick}
+LOG=$B/logs
+mkdir -p "$LOG"
+
+# Never lock large pages, set another value to run the tests with them
+export FA_POOL_GB=${FA_POOL_GB:--1}
+
+case "$(uname -s)" in
+    *_NT*)
+        # Windows has a timeout command of its own
+        PATH=/usr/bin:$PATH
+        start=()
+        ;;
+    *)
+        start=(${WINE-wine})
+        export WINEDEBUG=${WINEDEBUG--all}
+        export WINEDLLOVERRIDES="version=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+        ;;
+esac
+
+# Some tests abort on purpose
+ulimit -c 0
+
+pass=0
+fail=0
+failed=()
+
+# run NAME TIMEOUT LIB [VAR=value...] -- test [argument...]
+run() {
+    local name=$1 limit=$2 lib=$3
+    shift 3
+    local vars=("FA_TEST_LIB=$lib")
+    while [ "$1" != "--" ]; do
+        vars+=("$1")
+        shift
+    done
+    local prog=$2
+    shift 2
+    local log="$LOG/$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.=' '_').log"
+    local t0=$SECONDS
+    if timeout -k 10 "$limit" env "${vars[@]}" "${start[@]}" "$B/$prog.exe" "$@" >"$log" 2>&1; then
+        pass=$((pass + 1))
+        printf '  PASS  %-58s %4ds\n' "$name" $((SECONDS - t0))
+    else
+        local rc=$?
+        fail=$((fail + 1))
+        failed+=("$name")
+        printf '  FAIL  %-58s %4ds  exit %d, log %s\n' "$name" $((SECONDS - t0)) "$rc" "$log"
+        tail -n 15 "$log" | sed 's/^/        /'
+    fi
+}
+
+T=FA_FORCE_INIT=1
+
+suite_quick() {
+    echo "== test build, target process"
+    run "api"                                 300 fa_test.dll $T -- api
+    run "invalid_free"                        300 fa_test.dll $T -- invalid_free
+    for seed in 1 2; do
+        run "random_single seed $seed"            600 fa_test.dll $T -- random_single $seed 200000
+    done
+    run "random_threads seed 1"               600 fa_test.dll $T -- random_threads 1 3 6 40000
+    run "random_threads seed 2 16 threads"    600 fa_test.dll $T -- random_threads 2 3 16 20000
+    run "random_threads 64 MiB pool"          600 fa_test.dll $T FA_TEST_POOL_MB=64 -- random_threads 3 3 6 20000
+    run "thread_churn"                        600 fa_test.dll $T -- thread_churn 3600
+    run "size_classes default"                300 fa_test.dll $T -- size_classes \
+        5=16 40=48 200=208 512=576 600=704 2120=2240 4640=4672
+    run "size_classes FA_A600=0"              300 fa_test.dll $T FA_A600=0 -- size_classes 600=608
+    run "size_classes FA_ODD64=0"             300 fa_test.dll $T FA_ODD64=0 -- size_classes 600=640
+    run "size_classes no rounding"            300 fa_test.dll $T FA_ALLOW_8B=1 FA_A48=1 FA_TIGHT=1 -- size_classes \
+        5=8 40=64 2120=2128 4640=4640
+    run "trim"                                300 fa_test.dll $T -- trim 1
+    run "trim FA_TRIM=0"                      300 fa_test.dll $T FA_TRIM=0 -- trim 0
+    run "sym grouping default"                300 fa_test.dll $T -- sym_grouping 1
+    run "sym grouping disabled"               300 fa_test.dll $T FA_SYM=0 FA_PC_SHIFT=0 -- sym_grouping 0
+    run "decoder_patch"                       300 fa_test.dll $T -- decoder_patch
+    run "detours_cb"                          300 fa_test.dll $T -- detours_cb
+    run "process_exit"                        60 fa_test.dll $T -- process_exit
+
+    echo "== release builds without test hooks"
+    for lib in fa_release.dll version.dll; do
+        run "$lib api"                            300 $lib $T -- api
+        run "$lib invalid_free"                   300 $lib $T -- invalid_free
+        run "$lib random_threads seed 4"          600 $lib $T -- random_threads 4 3 6 40000
+        run "$lib process_exit FA_STATS=2"        60 $lib $T FA_STATS=2 -- process_exit
+    done
+
+    echo "== without FA_FORCE_INIT"
+    run "factorio_proxy"                      60 version.dll -- factorio_proxy
+    run "other_program"                       60 fa_test.dll -- other_program
+}
+
+suite_full() {
+    echo "== long randomized runs"
+    for seed in $(seq 100 119); do
+        run "random_single seed $seed 1M ops"     1800 fa_test.dll $T -- random_single $seed 1000000
+    done
+    for seed in $(seq 200 207); do
+        run "random_threads seed $seed"           1800 fa_test.dll $T -- random_threads $seed 40 12 40000
+    done
+    run "thread_churn 100000"                 1800 fa_test.dll $T -- thread_churn 100000
+    run "detours_cb 5000"                     1800 fa_test.dll $T -- detours_cb 5000
+    for i in $(seq 1 20); do
+        run "process_exit run $i"                 60 version.dll $T FA_STATS=2 -- process_exit
+    done
+}
+
+MATRIX=(
+    "FA_WTLS=0"
+    "FA_PROMOTE=0"
+    "FA_PROMOTE=2"
+    "FA_GEOM_SLAB=0"
+    "FA_GEOM_SLAB=1"
+    "FA_FULL_RECYCLE=0"
+    "FA_RECYCLE_HYST=0"
+    "FA_ODD64=0 FA_COLOR=0 FA_ALIGN64=0"
+    "FA_ODD64=2 FA_ALIGN64=2"
+    "FA_ALLOW_8B=1"
+    "FA_A48=1 FA_A600=0 FA_TIGHT=1"
+    "FA_COLOR_KB=0 FA_EVEN_COLOR=0"
+    "FA_COLOR_KB=60 FA_EVEN_COLOR=0"
+    "FA_SLACK_COLOR=0"
+    "FA_SYM=0"
+    "FA_SYM=0 FA_PC_SHIFT=0"
+    "FA_SYM=0 FA_PC_SHIFT=16"
+    "FA_UNWRAP=0"
+    "FA_STATS=1"
+    "FA_NEXT_FIT=0"
+    "FA_LAZY=0"
+    "FA_TRIM=0"
+    "FA_WTLS=0 FA_PROMOTE=0 FA_GEOM_SLAB=0 FA_COLOR=0 FA_ODD64=0 FA_ALIGN64=0 FA_A600=0 FA_TIGHT=1"
+)
+
+suite_matrix() {
+    echo "== flag matrix"
+    local i=0
+    for flags in "${MATRIX[@]}"; do
+        i=$((i + 1))
+        # shellcheck disable=SC2086
+        run "[$flags] api"                        300 fa_test.dll $T $flags -- api
+        # shellcheck disable=SC2086
+        run "[$flags] random_single"              600 fa_test.dll $T $flags -- random_single $((300 + i)) 150000
+        # shellcheck disable=SC2086
+        run "[$flags] random_threads"             600 fa_test.dll $T $flags -- random_threads $((400 + i)) 3 6 20000
+        # shellcheck disable=SC2086
+        run "[$flags] invalid_free"               300 fa_test.dll $T $flags -- invalid_free
+    done
+}
+
+case "$MODE" in
+    quick)  suite_quick ;;
+    full)   suite_quick; suite_full ;;
+    matrix) suite_matrix ;;
+    all)    suite_quick; suite_full; suite_matrix ;;
+    *)      echo "unknown mode $MODE, use quick, full, matrix or all"; exit 2 ;;
+esac
+
+echo
+echo "passed $pass, failed $fail"
+for f in "${failed[@]}"; do echo "  failed: $f"; done
+[ "$fail" -eq 0 ]
