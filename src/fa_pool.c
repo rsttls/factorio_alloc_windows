@@ -921,7 +921,7 @@ static int os_table_ensure_cap(void) {
     }
     size_t nbytes = (size_t)ncap * sizeof(OsAllocEntry);
     OsAllocEntry *nt = (OsAllocEntry *)VirtualAlloc(NULL, nbytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!nt) return 0;
+    if (!nt) return os_table != NULL; // entries are left in the present table
 
     OsAllocEntry *old = os_table;
     if (old) {
