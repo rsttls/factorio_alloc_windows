@@ -207,14 +207,24 @@ static cb_worker_fn cb_select_update(const FaCbmInfo *layout) {
 }
 
 static void install_cbm_worker(void) {
-    if (cfg_cb_opt <= 0 || cb_detour_active || !exe_func_count) return;
+    if (cfg_cb_opt <= 0 || cb_detour_active) return;
     FaCbmInfo found;
-    discover_cbm(&found);
-    if (!found.valid) return;
-    fa_cbm = found;
-    cb_worker_fn update = cb_select_update(&found);
-    patch_iat_entry((void **)found.slot, (void *)(uintptr_t)update, NULL);
-    if (*found.slot != (uintptr_t)update) return;
-    cb_write_active  = (update == fa_cbm_update_full_nta_write);
-    cb_detour_active = 1;
+    if (exe_func_count) {
+        discover_cbm(&found);
+    } else {
+        memset(&found, 0, sizeof(found));
+    }
+    if (found.valid) {
+        fa_cbm = found;
+        cb_worker_fn update = cb_select_update(&found);
+        patch_iat_entry((void **)found.slot, (void *)(uintptr_t)update, NULL);
+        if (*found.slot == (uintptr_t)update) {
+            cb_write_active  = (update == fa_cbm_update_full_nta_write);
+            cb_detour_active = 1;
+            return;
+        }
+    }
+    // Shown without FA_STATS, a game update can switch the option off
+    static const char msg[] = "[FA-WIN] warn: FA_CB_OPT has no effect, the update function of this program is not supported\n";
+    write_stderr_raw(msg, sizeof(msg) - 1);
 }
