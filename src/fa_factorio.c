@@ -493,6 +493,334 @@ static int cb_merge(CbState *to, const CbState *from) {
     return to->depth == from->depth && to->open == from->open;
 }
 
+// Before the original is replaced it runs in this interpreter with made up lists. It has
+// to make the same calls as the replacement and do nothing else, otherwise a game update
+// could change its work without a notice. The top byte of a made up address is its kind.
+enum { CBM_MANAGER = 1, CBM_LIST, CBM_BEHAVIOR, CBM_VTABLE, CBM_METHOD, CBM_OUTPUT, CBM_STACK };
+#define CBM_PTR(kind) (((uint64_t)(kind) << 56) + 0x5a5a5000U)
+#define CBM_APART     4096U // distance of two behaviors
+#define CBM_SLOTS     64U
+// Leave 32 bytes of Win64 shadow space (home slots [rsp+8..rsp+32]) inside stack[]
+#define CBM_TOP       (CBM_PTR(CBM_STACK) + (CBM_SLOTS - 5U) * 8U)
+
+enum { CBM_REFUSE, CBM_NEXT, CBM_RETURN };
+enum { CBM_REACHED = 1, CBM_TAKEN = 2, CBM_PASSED = 4 };
+enum { CBM_ADD = 0, CBM_SUB = 5, CBM_CMP = 7, CBM_TEST }; // x86 numbers, except for test
+#define CB_RAX 0
+#define CB_R8  8
+#define CB_R9  9
+
+typedef struct {
+    uint64_t v;
+    int      known; // 0 for what the caller or a call left behind
+} CbmValue;
+
+typedef struct {
+    const uint8_t   *code;
+    uint32_t         len, pos;
+    uintptr_t        addr;
+    const FaCbmInfo *cbm;
+    uint8_t         *seen;            // what the runs did at each instruction
+    CbmValue         reg[16], stack[CBM_SLOTS], mem;
+    int              flags, zf, cf;   // flags is 0 for none, 1 for only zf, 2 for both
+    uint64_t         tick, output, count, next;
+    uint64_t         others;          // what other workers claim after each batch
+    uint64_t         start, cur, end; // the claimed batch
+    int              batches, open;   // an open batch waits for finish
+    int              looping, stored; // after an update, after a change of the stack
+    int              result;          // rax holds something that nothing used
+} CbmRun;
+
+FA_INLINE int cbm_is(const CbmRun *r, int reg, uint64_t v) {
+    return r->reg[reg].known && r->reg[reg].v == v;
+}
+
+FA_INLINE int cbm_is_cond(const CbInsn *in) {
+    if ((in->op & 0xF0U) == 0x70U && in->op < 0x100U) return (int)(in->op & 15U);
+    if ((in->op & 0xFFF0U) == 0x0F80U) return (int)(in->op & 15U);
+    return -1;
+}
+
+static int cbm_address(const CbmRun *r, const CbInsn *in, uint64_t *addr) {
+    if (in->base < 0 || !r->reg[in->base].known) return 0;
+    *addr = r->reg[in->base].v + (uint64_t)(int64_t)in->disp;
+    if (in->index < 0) return 1;
+    *addr += r->reg[in->index].v * (uint64_t)in->scale;
+    return r->reg[in->index].known;
+}
+
+// Only the stack can be written, NULL for memory that the original should not touch
+static CbmValue *cbm_memory(CbmRun *r, uint64_t addr) {
+    const FaCbmInfo *c = r->cbm;
+    const uint64_t off = addr - CBM_PTR(addr >> 56);
+    r->mem.v = 0;
+    r->mem.known = 1;
+    switch (addr >> 56) {
+    case CBM_STACK:
+        return (addr >= r->reg[CB_RSP].v && off < CBM_SLOTS * 8U && !(off & 7U)) ? &r->stack[off / 8U] : NULL;
+    case CBM_MANAGER:
+        if (off == c->atomic_off)      break;
+        else if (off == c->begin_off)  r->mem.v = CBM_PTR(CBM_LIST);
+        else if (off == c->end_off)    r->mem.v = CBM_PTR(CBM_LIST) + r->count * 8U;
+        else if (off == c->tick_off)   r->mem.v = r->tick;
+        else if (off == c->mt_out_off) r->mem.v = CBM_PTR(CBM_OUTPUT);
+        break;
+    case CBM_LIST:
+        if (off / 8U < r->count && !(off & 7U)) r->mem.v = CBM_PTR(CBM_BEHAVIOR) + off / 8U * CBM_APART;
+        break;
+    case CBM_BEHAVIOR:
+        if (off == r->cur * CBM_APART) r->mem.v = CBM_PTR(CBM_VTABLE);
+        break;
+    case CBM_VTABLE:
+        if (off == c->vt_idx * 8U) r->mem.v = CBM_PTR(CBM_METHOD);
+        break;
+    }
+    return r->mem.v ? &r->mem : NULL;
+}
+
+FA_INLINE int cbm_is_stack(const CbmRun *r, const CbmValue *p) {
+    return p >= r->stack && p < r->stack + CBM_SLOTS;
+}
+
+static int cbm_set(CbmRun *r, CbmValue *dst, uint64_t v) {
+    if (!dst || dst == &r->mem) return CBM_REFUSE;
+    if (cbm_is_stack(r, dst)) r->stored = 1;
+    if (dst == &r->reg[CB_RAX]) r->result = 1;
+    dst->v = v;
+    dst->known = 1;
+    return CBM_NEXT;
+}
+
+static int cbm_alu(CbmRun *r, uint32_t op, CbmValue *dst, const CbmValue *src) {
+    const uint64_t a = dst->v, b = src->v;
+    const uint64_t v = (op == CBM_ADD) ? (a + b) : (op == CBM_TEST) ? (a & b) : (a - b);
+    if (!dst->known || !src->known || (op != CBM_ADD && op < CBM_SUB) || op == 6) return CBM_REFUSE;
+    r->flags = 2;
+    r->zf = (v == 0);
+    r->cf = (op == CBM_ADD) ? (v < a) : (op != CBM_TEST && a < b);
+    if (op == CBM_ADD || op == CBM_SUB) return cbm_set(r, dst, v);
+    if (dst == &r->reg[CB_RAX] || src == &r->reg[CB_RAX]) r->result = 0;
+    return CBM_NEXT;
+}
+
+static int cbm_end_call(CbmRun *r) {
+    for (int i = 0; i < 16; i++) {
+        if (i != CB_RSP && !cb_is_saved_reg(i)) r->reg[i].known = 0;
+    }
+    r->flags = r->stored = r->result = 0;
+    return CBM_NEXT;
+}
+
+static int cbm_visit(CbmRun *r) {
+    if (!r->open || r->cur >= r->end || !cbm_is(r, CB_RCX, CBM_PTR(CBM_BEHAVIOR) + r->cur * CBM_APART) ||
+        !cbm_is(r, CB_RDX, r->tick) || !cbm_is(r, CB_R8, r->output)) return CBM_REFUSE;
+    // Between two updates only one more argument sets R9 or writes the stack
+    if (r->looping && (r->stored || r->reg[CB_R9].known)) return CBM_REFUSE;
+    r->cur++;
+    r->looping = 1;
+    return cbm_end_call(r);
+}
+
+static int cbm_finish(CbmRun *r) {
+    if (!r->open || r->cur != r->end || !cbm_is(r, CB_RCX, r->output) || !cbm_is(r, CB_RDX, r->start) ||
+        r->reg[CB_R8].known || r->reg[CB_R9].known) return CBM_REFUSE;
+    r->open = 0;
+    return cbm_end_call(r);
+}
+
+static int cbm_claim(CbmRun *r, CbmValue *step) {
+    if (r->open || !step->known || step->v == 0 || step->v > 1024U) return CBM_REFUSE;
+    r->start = r->cur = r->end = r->next;
+    if (r->start < r->count) r->end += (r->count - r->start < step->v) ? (r->count - r->start) : step->v;
+    r->next += step->v + r->others;
+    r->batches++;
+    r->open = 1;
+    r->flags = r->looping = 0;
+    return cbm_set(r, step, r->start);
+}
+
+static int cbm_jump(CbmRun *r, int64_t rel) {
+    const uint64_t target = (uint64_t)r->pos + (uint64_t)rel;
+    if (target < r->len) {
+        r->pos = (uint32_t)target;
+        return CBM_NEXT;
+    }
+    if (r->addr + target != r->cbm->finish_addr || !cbm_finish(r)) return CBM_REFUSE;
+    return (r->reg[CB_RSP].v == CBM_TOP) ? CBM_RETURN : CBM_REFUSE;
+}
+
+static int cbm_step(CbmRun *r) {
+    const uint32_t at = r->pos;
+    CbInsn in;
+    if (!cb_read_insn(r->code + at, r->len - at, &in)) return CBM_REFUSE;
+    r->seen[at] |= CBM_REACHED;
+    r->pos += in.len;
+
+    const uint32_t op = in.op;
+    if (op == 0x90U || op == 0x0F1FU) return CBM_NEXT;
+
+    const int cc = cbm_is_cond(&in);
+    if (cc >= 0) {
+        if (cc < 2 || cc > 7 || r->flags < ((cc & 2) ? 2 : 1)) return CBM_REFUSE;
+        const int taken = ((((cc & 4) && r->zf) || ((cc & 2) && r->cf)) != (cc & 1));
+        r->seen[at] |= taken ? CBM_TAKEN : CBM_PASSED;
+        return taken ? cbm_jump(r, in.imm) : CBM_NEXT;
+    }
+    if (op == 0xEBU || op == 0xE9U) return cbm_jump(r, in.imm);
+    if (op == 0xE8U) {
+        return (r->addr + r->pos + (uint64_t)(int64_t)in.imm == r->cbm->finish_addr) ? cbm_finish(r) : CBM_REFUSE;
+    }
+    if (op == 0xC3U) {
+        return (r->reg[CB_RSP].v == CBM_TOP && !r->result) ? CBM_RETURN : CBM_REFUSE;
+    }
+    if ((op & 0xF8U) == 0x50U && op < 0x100U) { // push
+        if (in.rm == CB_RSP) return CBM_REFUSE;
+        r->reg[CB_RSP].v -= 8U;
+        CbmValue *slot = cbm_memory(r, r->reg[CB_RSP].v);
+        if (!slot) return CBM_REFUSE;
+        r->stored = 1;
+        *slot = r->reg[in.rm];
+        return CBM_NEXT;
+    }
+    if ((op & 0xF8U) == 0x58U && op < 0x100U) { // pop
+        if (in.rm == CB_RSP) return CBM_REFUSE;
+        CbmValue *slot = cbm_memory(r, r->reg[CB_RSP].v);
+        if (!slot) return CBM_REFUSE;
+        r->reg[CB_RSP].v += 8U;
+        r->reg[in.rm] = *slot;
+        return CBM_NEXT;
+    }
+    if ((op & 0xF8U) == 0xB8U && op < 0x100U) { // mov r32, imm32
+        if (in.wide || in.rm == CB_RSP) return CBM_REFUSE;
+        return cbm_set(r, &r->reg[in.rm], (uint64_t)(uint32_t)in.imm);
+    }
+
+    CbmValue imm;
+    imm.v = (uint64_t)(int64_t)in.imm;
+    imm.known = 1;
+    CbmValue one;
+    one.v = 1;
+    one.known = 1;
+
+    CbmValue *reg = &r->reg[in.reg];
+    CbmValue *rm = NULL;
+    uint64_t addr = 0;
+    if (in.rm >= 0) {
+        rm = &r->reg[in.rm];
+    } else if (op == 0x8DU) {
+        if (!in.wide || !cbm_address(r, &in, &addr)) return CBM_REFUSE;
+        return cbm_set(r, reg, addr);
+    } else {
+        if (!cbm_address(r, &in, &addr)) return CBM_REFUSE;
+        rm = cbm_memory(r, addr);
+    }
+    const uint32_t ext = (uint32_t)in.reg & 7U;
+    if (op == 0x0FC1U) {
+        if (!in.lock || !in.wide || in.rm >= 0) return CBM_REFUSE;
+        return (addr == CBM_PTR(CBM_MANAGER) + r->cbm->atomic_off) ? cbm_claim(r, reg) : CBM_REFUSE;
+    }
+    if (!rm) return CBM_REFUSE;
+    if (op == 0xFFU && ext == 2U) {
+        return (rm->known && rm->v == CBM_PTR(CBM_METHOD)) ? cbm_visit(r) : CBM_REFUSE;
+    }
+    if (!in.wide) {
+        if (op == 0x89U && in.rm >= 0 && reg->known) return cbm_set(r, rm, (uint32_t)reg->v);
+        if (op == 0x8BU && in.rm >= 0 && rm->known) return cbm_set(r, reg, (uint32_t)rm->v);
+        return CBM_REFUSE;
+    }
+    switch (op) {
+    case 0x89U:
+        if (cbm_is_stack(r, rm) && !reg->known) {
+            r->stored = 1;
+            *rm = *reg;
+            return CBM_NEXT;
+        }
+        return reg->known ? cbm_set(r, rm, reg->v) : CBM_REFUSE;
+    case 0x8BU:
+        if (cbm_is_stack(r, rm) && !rm->known) {
+            *reg = *rm;
+            return CBM_NEXT;
+        }
+        return rm->known ? cbm_set(r, reg, rm->v) : CBM_REFUSE;
+    case 0x01U:
+    case 0x29U:
+    case 0x39U:
+        return cbm_alu(r, op >> 3, rm, reg);
+    case 0x03U:
+    case 0x2BU:
+    case 0x3BU:
+        return cbm_alu(r, op >> 3, reg, rm);
+    case 0x81U:
+    case 0x83U:
+        return cbm_alu(r, ext, rm, &imm);
+    case 0x85U:
+        return cbm_alu(r, CBM_TEST, rm, reg);
+    case 0xFFU: // inc keeps the carry flag
+        if (ext != 0U || !cbm_alu(r, CBM_ADD, rm, &one)) return CBM_REFUSE;
+        r->flags = 1;
+        return CBM_NEXT;
+    case 0x69U:
+    case 0x6BU:
+        r->flags = 0;
+        return rm->known ? cbm_set(r, reg, rm->v * imm.v) : CBM_REFUSE;
+    case 0xC1U:
+        r->flags = 0;
+        if (!rm->known) return CBM_REFUSE;
+        if (ext == 4U) return cbm_set(r, rm, rm->v << (imm.v & 63U));
+        if (ext == 5U) return cbm_set(r, rm, rm->v >> (imm.v & 63U));
+        if (ext == 7U) return cbm_set(r, rm, (uint64_t)((int64_t)rm->v >> (imm.v & 63U)));
+        return CBM_REFUSE;
+    }
+    return CBM_REFUSE;
+}
+
+// True when the original claims batches until the end of the list, updates their behaviors
+// in order, finishes each batch and does nothing else
+static int cb_same_work(const uint8_t *code, uint32_t len, uintptr_t base_addr, const FaCbmInfo *cbm) {
+    if (len == 0 || len > CB_MAX_CODE) return 0;
+    uint8_t seen[CB_MAX_CODE];
+    memset(seen, 0, len);
+    for (uint32_t i = 0; i < 84U; i++) {
+        // Lists of 0 to 39 behaviors, one that needs all 64 bits of an index and one
+        // where the end of the first batch overflows
+        uint64_t count = i / 2U, next = 0;
+        if (count == 40U) { next = 1ULL << 40; count += next; }
+        if (count == 41U) next = 0ULL - 4ULL;
+        const uint32_t worker = (i & 1U) * 5U;
+        CbmRun r;
+        memset(&r, 0, sizeof(r));
+        r.code   = code;
+        r.len    = len;
+        r.addr   = base_addr;
+        r.cbm    = cbm;
+        r.seen   = seen;
+        r.tick   = (i & 1U) ? 0xfedcba9876543210ULL : 0x0123456789abcdefULL;
+        r.output = CBM_PTR(CBM_OUTPUT) + (uint64_t)worker * cbm->mt_stride;
+        r.count  = count;
+        r.next   = next;
+        r.others = (i & 1U) * 8U;
+        r.reg[CB_RCX].v = CBM_PTR(CBM_MANAGER);
+        r.reg[CB_RCX].known = 1;
+        r.reg[CB_RDX].v = 0x5a5a5a5a00000000ULL | worker;
+        r.reg[CB_RDX].known = 1;
+        r.reg[CB_RSP].v = CBM_TOP;
+        r.reg[CB_RSP].known = 1;
+
+        int state = CBM_NEXT;
+        for (int steps = 0; state == CBM_NEXT && steps < 10000; steps++) state = cbm_step(&r);
+        if (state != CBM_RETURN || !r.batches || r.open || (r.next < r.count && r.start < r.count)) return 0;
+    }
+    // An instruction or a condition that no run needed could do anything
+    for (uint32_t pos = 0; pos < len;) {
+        CbInsn in;
+        if (!cb_read_insn(code + pos, len - pos, &in)) return 0;
+        const uint8_t all = (cbm_is_cond(&in) >= 0) ? (CBM_REACHED | CBM_TAKEN | CBM_PASSED) : CBM_REACHED;
+        if (seen[pos] != all && in.op != 0x90U && in.op != 0x0F1FU) return 0;
+        pos += in.len;
+    }
+    return 1;
+}
+
 static int cb_decode_update(uintptr_t code, uint32_t len, FaCbmInfo *out) {
     if (len == 0 || len > CB_MAX_CODE) return 0;
     size_t bytes = (size_t)len * sizeof(CbState);
@@ -541,7 +869,11 @@ static int cb_decode_update(uintptr_t code, uint32_t len, FaCbmInfo *out) {
     out->mt_stride   = (uint32_t)f.stride;
     out->atomic_off  = (uint32_t)f.atomic;
     out->vt_idx      = (uint32_t)f.vt_off >> 3;
-    out->valid       = 1;
+    if (!cb_same_work((const uint8_t *)code, len, code, out)) {
+        memset(out, 0, sizeof(*out));
+        return 0;
+    }
+    out->valid = 1;
     return 1;
 }
 

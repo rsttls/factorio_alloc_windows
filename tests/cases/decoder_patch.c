@@ -21,7 +21,10 @@ static const Change changes[] = {
     { 0x7e, 0xb8, "no finish" },
     { 0x87, 0x09, "two sizes of a claim" },
     { 0x2f, 0x30, "another field for the tick" },
-    { 0xea, 0xc3, "returns without a finish" }
+    { 0xea, 0xc3, "returns without a finish" },
+    { 0x55, 0x76, "wrong unsigned branch on batch end" },
+    { 0x76, 0x76, "off-by-one loop bound" },
+    { 0xc6, 0x76, "off-by-one tail loop bound" }
 };
 enum { CHANGES = sizeof(changes) / sizeof(changes[0]), UNCHANGED = 0xffff };
 
