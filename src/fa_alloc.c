@@ -515,31 +515,27 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         uint32_t rem_b  = nslots & 63U;
         uint32_t nwords = full_w + (rem_b ? 1U : 0U);
 
-        PageMeta *pm = &page_metas[pidx];
-        uint64_t bm_cap = pm->bm ? pm->bm[-1] : 0ULL;
-        if (!pm->bm || bm_cap < nwords) {
-            uint64_t *old_raw = pm->bm ? (pm->bm - 1) : NULL;
-            size_t got_bytes = 0;
-            uint64_t *raw = (uint64_t *)meta_alloc((size_t)(nwords + 1U) * sizeof(uint64_t), &got_bytes);
-            if (FA_UNLIKELY(!raw)) {
-                pool_free_pages(pidx, spages);
-                return os_arena_fallback_alloc(a, req_size, zero);
-            }
-            raw[0] = (got_bytes / sizeof(uint64_t)) - 1ULL;
-            pm->bm = raw + 1;
-            if (old_raw) {
-                meta_free(old_raw, (size_t)(bm_cap + 1ULL) * sizeof(uint64_t));
-            }
+        uint64_t *bm = (uint64_t *)meta_alloc((size_t)nwords * sizeof(uint64_t));
+        if (FA_UNLIKELY(!bm)) {
+            pool_free_pages(pidx, spages);
+            return os_arena_fallback_alloc(a, req_size, zero);
         }
-        for (uint32_t i = 0; i < full_w; i++) pm->bm[i] = ~0ULL;
-        if (rem_b) pm->bm[full_w] = (1ULL << rem_b) - 1ULL;
+        for (uint32_t i = 0; i < full_w; i++) bm[i] = ~0ULL;
+        if (rem_b) bm[full_w] = (1ULL << rem_b) - 1ULL;
 
         fa_lock(&a->lock);
         if (FA_UNLIKELY(a->avail_len > 0)) {
             fa_unlock(&a->lock);
             pool_free_pages(pidx, spages);
+            meta_free(bm, (size_t)nwords * sizeof(uint64_t));
             fa_lock(&a->lock);
             continue;
+        }
+        if (FA_UNLIKELY(!arena_heap_reserve(a))) {
+            fa_unlock(&a->lock);
+            pool_free_pages(pidx, spages);
+            meta_free(bm, (size_t)nwords * sizeof(uint64_t));
+            return os_arena_fallback_alloc(a, req_size, zero);
         }
 
         uint16_t bias = 0;
@@ -550,6 +546,8 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
             bias = (uint16_t)(((seq * 29U) % (max_lines + 1U)) << 6);
         }
 
+        PageMeta *pm = &page_metas[pidx];
+        pm->bm         = bm;
         pm->head_page  = pidx;
         pm->num_slots  = nslots;
         pm->free_count = nslots;
@@ -559,11 +557,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         pm->arena_id   = aid;
         pm->slab_pages = (uint8_t)spages;
 
-        if (FA_UNLIKELY(!arena_heap_push(a, pidx))) {
-            fa_unlock(&a->lock);
-            pool_free_pages(pidx, spages);
-            return os_arena_fallback_alloc(a, req_size, zero);
-        }
+        arena_heap_push(a, pidx);
 
         for (uint32_t k = 1; k < spages; k++) {
             page_metas[pidx + k].head_page = pidx;
@@ -572,6 +566,7 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         fa_atomic_store_u8(&pm->kind, KIND_SLAB_HEAD);
 
         if (a->slabs_minted < 5U) a->slabs_minted++;
+        a->slabs++;
         uint32_t lp = a->live_pages + spages;
         fa_atomic_store_u32(&a->live_pages, lp);
         if (lp > a->peak_pages) fa_atomic_store_u32(&a->peak_pages, lp);
@@ -747,26 +742,26 @@ static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageM
     fa_atomic_store_u64(&pm->bm[w], word | mask);
     if (w < pm->hint_word) pm->hint_word = (uint16_t)w;
     uint32_t fc = ++pm->free_count;
-    int pushed = 1;
-    // A full slab is not in the heap. When the push fails the next free tries it again.
+    // A full slab is not in the heap, and arena_heap_reserve made room for every slab.
     if (pm->heap_pos == 0xFFFFFFFFU) {
-        pushed = arena_heap_push(a, head);
+        arena_heap_push(a, head);
     }
     // An empty slab restarts at slot 0, and a recycled one must not stay the cursor
     if (fc == pm->num_slots && a->cur_pidx == head) a->cur_pidx = 0xFFFFFFFFU;
     int can_recycle_last = cfg_full_recycle && !a->is_nursery && pm->num_slots >= 32U &&
                            (!cfg_recycle_hyst || a->peak_pages > a->min_slab_pages);
-    if (fc == pm->num_slots && (a->avail_len > 1U || can_recycle_last || !pushed)) {
+    if (fc == pm->num_slots && (a->avail_len > 1U || can_recycle_last)) {
         arena_heap_remove(a, head);
         uint32_t lp = a->live_pages - spages;
         fa_atomic_store_u32(&a->live_pages, lp);
-        if (lp == 0) a->slabs_minted = 0;
+        if (--a->slabs == 0) a->slabs_minted = 0;
+        uint64_t *old_bm = pm->bm;
+        fa_atomic_store_u64((volatile uint64_t *)&pm->bm, 0);
+        meta_free(old_bm, (size_t)((pm->num_slots + 63U) >> 6) * sizeof(uint64_t));
         for (uint32_t k = 0; k < spages; k++) {
             fa_atomic_store_u8(&page_metas[head + k].kind, KIND_FREE);
         }
         recycle = 1;
-    } else if (!pushed && a->cur_pidx == 0xFFFFFFFFU) {
-        a->cur_pidx = head;
     }
     fa_unlock(&a->lock);
 
@@ -863,7 +858,8 @@ FA_INLINE int try_query_usable_size(const void *p, size_t *out_sz) {
             Arena *a = &arenas[aid];
             uint32_t slot = (uint32_t)(((uint64_t)coff * a->magic_mul) >> 40);
             if (slot >= pm->num_slots || (size_t)slot * a->slot_size != coff) { *out_sz = 0; return 1; }
-            if (pm->bm && (fa_atomic_load_u64(&pm->bm[slot >> 6]) & (1ULL << (slot & 63U))) != 0) {
+            uint64_t *bm = (uint64_t *)(uintptr_t)fa_atomic_load_u64((volatile uint64_t *)&pm->bm);
+            if (bm && (fa_atomic_load_u64(&bm[slot >> 6]) & (1ULL << (slot & 63U))) != 0) {
                 *out_sz = 0;
                 return 1;
             }

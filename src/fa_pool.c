@@ -559,23 +559,23 @@ static size_t pool_shrink_large(uint32_t head, size_t size) {
 // ============================================================================
 // Exact Per-Arena Binary Min-Heap of Partially-Free Slabs
 // ============================================================================
-FA_INLINE int arena_heap_push(Arena *a, uint32_t pidx) {
-    if (a->avail_len >= a->avail_cap) {
-        uint32_t old_cap = a->avail_cap;
-        uint32_t *old_heap = a->avail_heap;
-        uint32_t ncap = (old_cap == 0) ? 16U : (old_cap << 1);
-        size_t got_bytes = 0;
-        uint32_t *nh = (uint32_t *)meta_alloc((size_t)ncap * sizeof(uint32_t), &got_bytes);
-        if (!nh) return 0;
-        if (a->avail_len > 0) {
-            memcpy(nh, old_heap, (size_t)a->avail_len * sizeof(uint32_t));
-        }
-        a->avail_heap = nh;
-        a->avail_cap = (uint32_t)(got_bytes / sizeof(uint32_t));
-        if (old_heap) {
-            meta_free(old_heap, (size_t)old_cap * sizeof(uint32_t));
-        }
+// Ensures avail_heap has room for every slab of the arena, so that a free never needs memory.
+static int arena_heap_reserve(Arena *a) {
+    uint32_t cap = a->avail_heap ? (1U << a->heap_lg) : 0U;
+    if (a->slabs < cap) return 1;
+    uint32_t lg = cap ? (a->heap_lg + 1U) : 4U;
+    uint32_t *heap = (uint32_t *)meta_alloc(sizeof(uint32_t) << lg);
+    if (!heap) return 0;
+    if (a->avail_len > 0) {
+        memcpy(heap, a->avail_heap, (size_t)a->avail_len * sizeof(uint32_t));
     }
+    meta_free(a->avail_heap, (size_t)cap * sizeof(uint32_t));
+    a->avail_heap = heap;
+    a->heap_lg = (uint8_t)lg;
+    return 1;
+}
+
+FA_INLINE void arena_heap_push(Arena *a, uint32_t pidx) {
     uint32_t i = a->avail_len++;
     while (i > 0) {
         uint32_t parent = (i - 1U) >> 1;
@@ -587,7 +587,6 @@ FA_INLINE int arena_heap_push(Arena *a, uint32_t pidx) {
     }
     a->avail_heap[i] = pidx;
     page_metas[pidx].heap_pos = i;
-    return 1;
 }
 
 FA_INLINE void arena_heap_remove(Arena *a, uint32_t pidx) {
@@ -663,7 +662,7 @@ static void init_arena(uint16_t aid, uint8_t bclass, uint32_t slot_size,
     a->magic_mul      = ((1ULL << 40) + slot_size - 1ULL) / slot_size;
     a->avail_heap     = NULL;
     a->avail_len      = 0;
-    a->avail_cap      = 0;
+    a->slabs          = 0;
     a->live_pages     = 0;
     a->peak_pages     = 0;
     a->cur_pidx       = 0xFFFFFFFFU;
@@ -675,6 +674,7 @@ static void init_arena(uint16_t aid, uint8_t bclass, uint32_t slot_size,
     a->min_slab_pages = (slot_size <= 1024U) ? 1U : (uint8_t)MED_SLAB_PAGES;
     a->is_nursery     = is_nursery;
     a->no_color       = 0;
+    a->heap_lg        = 0;
 }
 
 static WtlsCache *wtls_alloc_cache(void) {
@@ -1111,7 +1111,7 @@ static void *os_arena_fallback_alloc(const Arena *a, size_t req_size, int zero) 
         if (raw) VirtualFree(raw, 0, MEM_RELEASE);
         return os_fallback_alloc(req_size, fb_align, zero);
     }
-    s = (OsSlab *)meta_alloc(sizeof(OsSlab), NULL);
+    s = (OsSlab *)meta_alloc(sizeof(OsSlab));
     if (!s) {
         VirtualFree(raw, 0, MEM_RELEASE);
         return os_fallback_alloc(req_size, fb_align, zero);

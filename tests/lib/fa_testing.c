@@ -29,22 +29,31 @@ static uint32_t test_bits(uint64_t w) {
     return n;
 }
 
-static uint32_t test_arena_pages[MAX_ARENAS];
+static uint32_t test_arena_pages[MAX_ARENAS], test_arena_slabs[MAX_ARENAS];
 
 static uint32_t test_check_pages(void) {
     uint32_t bad = 0, live = 0;
     memset(test_arena_pages, 0, sizeof(test_arena_pages));
+    memset(test_arena_slabs, 0, sizeof(test_arena_slabs));
     for (uint32_t p = 0, n; p < pool_high_water; p += n) {
         const PageMeta *pm = &page_metas[p];
         int slab = (pm->kind == KIND_SLAB_HEAD), large = (pm->kind == KIND_LARGE_HEAD);
         n = slab ? pm->slab_pages : large ? pm->free_count : 1U;
         if (n == 0) return bad + 1U;
+        if (!slab && pm->bm) bad++;
         if (!slab && !large && pm->kind != KIND_FREE) bad++;
         if (slab) {
-            uint32_t free_slots = 0;
-            for (uint32_t w = 0; w < (pm->num_slots + 63U) / 64U; w++) free_slots += test_bits(pm->bm[w]);
-            if (free_slots != pm->free_count || pm->arena_id >= next_arena) bad++;
-            else test_arena_pages[pm->arena_id] += n;
+            if (!pm->bm) {
+                bad++;
+            } else {
+                uint32_t free_slots = 0;
+                for (uint32_t w = 0; w < (pm->num_slots + 63U) / 64U; w++) free_slots += test_bits(pm->bm[w]);
+                if (free_slots != pm->free_count || pm->arena_id >= next_arena) bad++;
+                else {
+                    test_arena_pages[pm->arena_id] += n;
+                    test_arena_slabs[pm->arena_id]++;
+                }
+            }
         }
         for (uint32_t k = 0; k < n; k++) {
             const PageMeta *t = &page_metas[p + k];
@@ -66,6 +75,8 @@ static uint32_t test_check_arenas(void) {
     for (uint32_t a = 0; a < next_arena; a++) {
         const Arena *ar = &arenas[a];
         if (ar->live_pages != test_arena_pages[a]) bad++;
+        uint32_t cap = ar->avail_heap ? (1U << ar->heap_lg) : 0U;
+        if (ar->slabs != test_arena_slabs[a] || ar->slabs > cap) bad++;
         for (uint32_t i = 0; i < ar->avail_len; i++) {
             const PageMeta *pm = &page_metas[ar->avail_heap[i]];
             if (pm->heap_pos != i || pm->arena_id != a || pm->kind != KIND_SLAB_HEAD || !pm->free_count) bad++;

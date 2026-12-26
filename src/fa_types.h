@@ -124,7 +124,7 @@ FA_INLINE void fa_unlock(volatile int32_t *lk) {
 #define KIND_LARGE_TAIL   4
 
 typedef struct {
-    uint64_t *bm;             // KIND_SLAB_HEAD: bitmap storage (bm[-1] holds bm_cap); preserved across reuse
+    uint64_t *bm;             // KIND_SLAB_HEAD: bitmap of the free slots
     uint32_t  head_page;      // head page index for SLAB_TAIL / LARGE_TAIL
     uint32_t  free_count;     // KIND_SLAB_HEAD: free slots; KIND_LARGE_HEAD: span npages
     uint32_t  num_slots;      // KIND_SLAB_HEAD: total slots in slab
@@ -147,7 +147,7 @@ typedef struct __attribute__((aligned(64))) Arena_s {
     uint64_t  magic_mul;
     uint32_t *avail_heap;     // binary min-heap of PageMeta indices ordered by physical page
     uint32_t  avail_len;
-    uint32_t  avail_cap;
+    uint32_t  slabs;          // live slabs of the arena
     volatile uint32_t live_pages;
     uint32_t  peak_pages;
     uint32_t  cur_pidx;       // slab of the previous allocation
@@ -159,6 +159,7 @@ typedef struct __attribute__((aligned(64))) Arena_s {
     uint8_t   min_slab_pages;
     uint8_t   is_nursery;
     uint8_t   no_color;
+    uint8_t   heap_lg;        // avail_heap holds 1 << heap_lg entries
 } Arena;
 FA_STATIC_ASSERT(sizeof(Arena) == 64, arena_64_bytes);
 
@@ -507,19 +508,16 @@ FA_INLINE int meta_bucket(size_t bytes) {
     return (lg <= 6U) ? 0 : (int)(lg - 6U);
 }
 
-static void *meta_alloc(size_t bytes, size_t *actual_bytes) {
+static void *meta_alloc(size_t bytes) {
     if (bytes > (64ULL << 10)) {
         size_t rsz = (bytes + 4095ULL) & ~4095ULL;
         DWORD saved_err = GetLastError();
         void *p = VirtualAlloc(NULL, rsz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (p) SetLastError(saved_err);
-        if (!p) return NULL;
-        if (actual_bytes) *actual_bytes = rsz;
         return p;
     }
     int bk = meta_bucket(bytes);
     size_t bsz = 64ULL << bk;
-    if (actual_bytes) *actual_bytes = bsz;
 
     if (!fa_lock(&meta_lock)) return NULL;
     void *fl = meta_freelists[bk];
