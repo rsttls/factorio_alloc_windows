@@ -1,4 +1,4 @@
-# Builds with MinGW-w64, on Windows or on Linux. README.md has the commands for MSVC.
+# Builds with MinGW-w64, on Windows or on Linux. docs/BUILDING.md has the commands for MSVC.
 ifeq ($(origin CC),default)
 CC       := x86_64-w64-mingw32-gcc
 endif

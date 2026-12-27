@@ -1,29 +1,29 @@
 # factorio_alloc_windows tests
 
-Every test is a normal program that loads the allocator and calls it through the same
-imports that Factorio uses. The runner never lets a test lock large pages
-(`FA_POOL_GB=-1` is exported), set `FA_POOL_GB=0` to run the tests with them.
+Use this branch only with Factorio 2.1.28 win64. The allocator tests run without the game. The optional [correctness scenario](#factorio-2128-correctness-checks) uses the Windows game under Wine.
+
+## Running the tests
+
+From the repository root, use MinGW-w64, GNU Make and Bash. The runner defaults to `FA_POOL_GB=-1` to avoid locking large pages. It honors an explicit value such as `FA_POOL_GB=0`.
 
 ```bash
 cd tests
-make test            # build everything and run the quick suite, about half a minute
+make test            # build and run the quick suite, including opts
 ./run.sh full        # quick suite plus long randomized runs
 ./run.sh matrix      # quick tests across 23 combinations of FA_* flags
 ./run.sh all         # everything above
 ```
 
-This needs MinGW-w64, GNU Make and bash, for example in an MSYS2 shell. On Linux the
-runner starts the programs with Wine, `WINE` selects another command for that.
+In MSYS2, use `make test CC=gcc` if the compiler is named `gcc`. On Linux the runner starts the programs with Wine. Set `WINE` to choose another command.
 
 `build.cmd` builds the same files with MSVC in an x64 Native Tools Command Prompt.
 `run.sh` does not care which compiler was used and also runs in Git Bash.
 
-Logs of every run are in `build/logs`. To run one test by hand, set `FA_FORCE_INIT=1`,
-because the allocator starts on its own only in programs named after Factorio, and name
-the library in `FA_TEST_LIB`:
+Logs are in `tests/build/logs`. Programs named `factorio*` get the full `FA_ALL_OPT=1` preset by default. Forcing initialization in other executables enables the allocator while leaving game hooks off unless explicitly requested. To run a test by hand from the repository root, open a fresh Command Prompt and specify the test library.
 
 ```bat
 cd tests\build
+set FA_POOL_GB=-1
 set FA_FORCE_INIT=1
 set FA_TEST_LIB=fa_test.dll
 random_threads.exe 2 3 6 60000
@@ -40,15 +40,15 @@ of the allocator.
 | `version.dll` | the same as a proxy, built with `-DFA_PROXY_VERSION` |
 | `fa_test.dll` | same flags, built from `lib/fa_testing.c` with the hooks below |
 
-`fa_testing.c` includes `factorio_alloc_windows.c` directly (plus the hook file
-`lib/fa_test_cb.c`), so it can read all of its static state, and adds
+`fa_testing.c` includes `factorio_alloc_windows.c` directly (plus
+`lib/fa_test_cb.c` and `lib/fa_test_opts.c`), so it can read all of its static state, and adds
 `fa_test_check_heap()`, a consistency check of the allocator state (page kinds against
 the page and commit bitmaps, slab bitmaps against `free_count`, arena heaps, live page
 counters), plus a few introspection functions declared in `lib/common.h`. Tests call it
 at quiet points. Against the release builds these checks are skipped and only the
 behavioural checks run.
 
-It defines `FA_TESTING`, which enables two test only variables in the allocator:
+The `FA_TESTING` build supports two extra environment variables.
 
 | Variable | Effect |
 | :--- | :--- |
@@ -67,7 +67,7 @@ It defines `FA_TESTING`, which enables two test only variables in the allocator:
 | `size_classes` | slot sizes with `FA_A600`, `FA_ODD64`, `FA_TIGHT`, `FA_A48` and `FA_ALLOW_8B` |
 | `trim` | idle memory goes back to Windows while other threads allocate, neighbours keep their contents, nothing goes back with `FA_TRIM=0` |
 | `sym_grouping` | calls of one function share an arena, functions do not, also behind wrappers like those of the static CRT. Every call has its own arena with `FA_SYM=0` and `FA_PC_SHIFT=0` |
-| `decoder_patch` | the decoder of `FA_CB_OPT` finds the fields of the update functions of Factorio 2.0.77 and 2.1.23, a function with one changed byte is refused |
+| `decoder_patch` | Historical 2.0.77 and 2.1.23 code samples exercise the control behavior decoder and rejection of a one-byte mutation. These are test fixtures only. |
 | `detours_cb` | the workers of `FA_CB_OPT` with these functions in all modes. Every item is updated once, in order and by the function of its class, for many batch sizes and distances |
 | `opts` | Grouped patch failure, truncated priority tables, entity iterator changes and unsupported loops. On AVX2 CPUs it checks rounding, replay fallback, worker ownership and cleanup. On BMI2 CPUs it checks negative radar coordinates, ties, holes and pending sectors. |
 | `process_exit` | the process ends while six threads allocate, also with statistics |
@@ -79,10 +79,10 @@ is filled with a seeded pattern, which is verified before it is freed or realloc
 failing run prints its seed, for example `random_single 123 1000000`, and the same seed
 reproduces it.
 
-## Factorio 2.1.28 scenario
+## Factorio 2.1.28 correctness checks
 
 On Linux with Wine, run this optional test from the repository root after building
-`version.dll`. The Windows zip distribution, AVX2 and BMI2 are required.
+`version.dll`. The Windows 2.1.28 zip distribution, AVX2, BMI2 and a CPU compatible with the proxy build are required.
 
 ```bash
 bash tests/factorio.sh ~/tmp/Factorio_2.1.28/bin/x64/factorio.exe
@@ -93,14 +93,19 @@ The script copies the executable and configuration template into a new directory
 `tests/build`, reads the installation's data directory and uses a private scenario,
 mod directory and write path. Set `WINEPREFIX` to select a separate Wine environment.
 
-The game runs the scenario once without the proxy and again with the preset,
-a lower worker threshold, diagnostic verification and the parallel window alone.
-Each run must match the unmodified game's 220 samples of stored energy, research
-and radar progress, plus the coordinates and tick of each scanned sector. The
-script also checks the active hooks and confirms that workers actually ran.
-This checks sampled simulation state and does not establish a full-save checksum.
+The script clears inherited `FA_*` settings and runs unmodified Factorio first. It then loads the proxy with `FA_POOL_GB=-1` and `FA_STATS=2` and checks five configurations.
+
+| Run | What it checks |
+| :--- | :--- |
+| `default` | With `FA_ALL_OPT` unset, all seven modes activate, including eight entity loops. |
+| `allocator` | `FA_ALL_OPT=0` keeps the allocator and turns all seven game modes off. |
+| `workers` | `FA_EN_WINDOW_MIN=256` exercises parallel work on the small map. `FA_RADAR_SCAN=0` leaves chart lookups active. |
+| `verify` | Explicit `FA_ALL_OPT=1` with sparse and parallel verification, a lower worker threshold and deeper entity prefetching. Both verification counters must show checks with zero mismatches. |
+| `window` | `FA_ALL_OPT=0` with `FA_EN_WINDOW=5` and a lower threshold exercises four-way work without sparse replay. |
+
+Each proxy run must match the unmodified game's 220 samples of stored energy, research and radar progress, plus the coordinates and tick of each scanned sector. The test compares sampled state only. It does not establish a full-save checksum or measure performance.
 
 ## GitHub Actions
 
 `.github/workflows/tests.yml` builds the tests with MSVC and with MinGW-w64 and runs
-every suite on each push and pull request, one parallel job per compiler and suite.
+`quick`, `full` and `matrix` on each push and pull request. The game scenario is a separate local check.

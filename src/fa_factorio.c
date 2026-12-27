@@ -1,10 +1,9 @@
 // ============================================================================
 // ControlBehaviorManager::update Discovery & Decoder (FA_CB_OPT)
 // ============================================================================
-// ControlBehaviorManager::update is found through the type information of the program
-// and decoded. Its vtable entry then leads to one of the workers in fa_cb.c, the code of the
-// program is not changed. Works without a PDB for Factorio 2.0, 2.1 and later versions
-// that keep the shape of the function.
+// Find ControlBehaviorManager::update using RTTI and validate the native worker
+// before redirecting its vtable entry to fa_cb.c. No PDB is required. This
+// branch targets the Factorio 2.1.28 win64 executable.
 
 FA_INLINE uint32_t fa_read_u32(const uint8_t *p) {
     uint32_t v;

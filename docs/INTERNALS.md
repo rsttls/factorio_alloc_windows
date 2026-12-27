@@ -2,21 +2,26 @@
 
 [Back to README](../README.md)
 
+This branch targets Factorio 2.1.28 on x86-64 Windows. It shares the core allocator and control behavior prefetching with `main`. The [default preset](CONFIGURATION.md#optional-features) also enables electric network, entity update and radar optimizations.
+
 ## Core allocator
 
-- **Unified 128 GiB virtual pool (`VirtualAlloc2`).** Reserves a 1 GiB-aligned 128 GiB contiguous placeholder window (`MEM_RESERVE_PLACEHOLDER`), then lazily materializes 1 GiB slices on demand (`FA_LAZY=1`) with `MEM_EXTENDED_PARAMETER_NONPAGED_HUGE` (`0x10`) for true 1 GiB PDPE huge pages. If physical RAM is fragmented or `FA_POOL_GB` is reached, slices step down to 2 MiB large pages (1 GiB / 256 MiB placeholder slices) and lazy 2 MiB demand-committed 4 KiB overflow. Hot metadata (`page_metas`, `pc_table`, and a 16 MiB `meta_lp_pool` prefix) is also backed by 2 MiB large pages. Locks use `ntdll!RtlWaitOnAddress` sleeping futexes with off-lock slab allocation and slice materialization. Falls back to `VirtualAlloc(MEM_LARGE_PAGES)` or pure 4 KiB demand-commit when `SeLockMemoryPrivilege` is unavailable.
-- **Loader-lock-safe privilege enablement.** Enables `SeLockMemoryPrivilege` via `ntdll!RtlAdjustPrivilege(4, ...)` instead of `advapi32!LookupPrivilegeValueA`, avoiding RPC calls to `lsass.exe` inside `DllMain` and removing any `advapi32.lib` link dependency.
-- **Portable `.pdata` `UNWIND_INFO` call-site unwrapper.** Decodes statically linked MSVC CRT wrapper deltas (`operator new` → `malloc` → `_malloc_base` → `HeapAlloc`) once via `RtlLookupFunctionEntry` (including PGO chained `RUNTIME_FUNCTION`s), verifies return-site epilogue patterns, and bounds-checks against inline TEB stack limits (`NtCurrentTeb()`), caching results in a 16,384-entry `wrap_cache` with zero hardcoded offsets or PDBs.
-- **Zero-dependency PE IAT hooker and `version.dll` proxy.** Patches `factorio.exe` (and already-loaded CRT DLLs) Import Address Tables in `DllMain(DLL_PROCESS_ATTACH)` for both static `/MT` Win32 Heap APIs (`HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`) and dynamic `/MD` UCRT/C++ CRT APIs, forwarding pre-hook and private-heap pointers back to Windows. `HeapSize` returns the slot size, which can be larger than the requested size. The `_aligned_*` functions of a dynamic CRT are not replaced; their memory comes from the pool through the CRT's `HeapAlloc`. Skips pool initialization and IAT hooking for non-`factorio*` processes unless `FA_FORCE_INIT=1`. Building with `-DFA_PROXY_VERSION` exports all 17 `version.dll` APIs (lazily loading `%SystemRoot%\System32\version.dll` outside the loader lock).
-- **Call-site promotion and function grouping.** Cold singleton sites (`< 32` allocations) pack into per-class nursery arenas, while high-volume sites promote into dedicated arenas (up to 8,192), plus reserved power-of-two aligned arenas (128 B – 32 KiB). With `FA_SYM=1`, promoted sites of the same size class are grouped by their enclosing function from the PE exception directory (`.pdata`), co-locating paired allocations in the same constructor. With `FA_SYM=0`, caller PCs are shifted by `FA_PC_SHIFT` (8 bits = 256 B buckets). A 2 KiB TLS lookaside cache keeps lookups off L2/L3.
-- **Compact 32-byte `PageMeta`, slabs and trimming.** Dedicated arenas grow slabs geometrically from 64 KiB up to 2 MiB (64 KiB base quantum), always picking the lowest physical slab (exact binary min-heap) and lowest free bitmap bit when switching slabs, while next-fit (`FA_NEXT_FIT=1`) keeps filling the previous slab in slot order. Each arena's heap reserves room for every live slab when the slab is created, so a free never needs to allocate memory. A slab's slot bitmap is freed together with its pages when recycled. Single-slab recycle hysteresis (`FA_RECYCLE_HYST=1`) retains the initial slab of tiny `0→1→0` scratch arenas. When half of the used memory and at least 256 MiB became free, idle 2 MiB ranges of 4 KiB pages go back to Windows (`FA_TRIM=1`); 1 GiB and 2 MiB large pages stay until process exit.
-- **Lock-free worker TLS magazine and coloring.** Worker threads (`!tls_is_main`) get a lock-free `64 × 16` per-arena TLS magazine (`FA_WTLS=1`, flushed in `DllMain(DLL_THREAD_DETACH)`) for allocations up to 8,256 bytes. Size classes `>= 240 B` are 64-byte aligned (`FA_ALIGN64=1`), classes `>= 512 B` use odd multiples of 64 bytes (`FA_ODD64=1`), and even-64B / small (`<= 160 B`) `>= 512 KiB` slabs reserve 4 KiB of coloring slack (`FA_COLOR_KB=4`, `FA_EVEN_COLOR=1`).
+- **Virtual pool.** The allocator tries to reserve 128 GiB of contiguous address space and retries with smaller windows if needed. With `VirtualAlloc2` and the lock-pages privilege, it can replace placeholders on demand in 1 GiB slices. It tries 1 GiB huge pages, then 2 MiB large pages, with 4 KiB demand-committed pages for overflow. Selected metadata can also use 2 MiB pages. See [huge-page configuration](HUGE_PAGES.md).
+- **Call sites.** The unwrapper uses Windows x64 unwind data to look past static CRT and C++ frames such as `operator new` and `malloc`. It checks return sites and thread stack bounds, and caches wrapper information in a 16,384-entry table.
+- **Allocation grouping.** New sites start in a shared nursery for their size class. The default promotion threshold is 32 allocations, or eight for slots larger than 1 KiB. With `FA_SYM=1`, sites in the same enclosing function and size class can share a dedicated arena using the PE exception directory (`.pdata`). The fallback groups caller addresses into 256-byte buckets by default.
+- **Slabs.** Each pool page has a 32-byte `PageMeta`. Dedicated arenas grow slabs up to 2 MiB. Next-fit placement reuses the current slab before consulting a min-heap of available slabs. Empty slabs can be recycled, with the initial slab retained for small scratch arenas.
+- **Workers and cache lines.** Worker threads cache up to 16 slots per bucket in 64 thread-local buckets. The DLL flushes them at thread exit. The allocator adjusts slot strides and slab starting offsets to distribute accesses across cache sets.
+- **Trimming.** With `FA_TRIM=1`, the allocator can return idle 2 MiB ranges of ordinary pages to Windows when at least half the used memory and at least 256 MiB have become free. Large and huge pages remain allocated until exit.
+
+## Windows startup
+
+The `version.dll` proxy exports 17 version APIs and forwards calls to the system library. At process attach, it checks the [executable name](CONFIGURATION.md#process-detection) and redirects imports in the main executable and loaded runtime libraries. It supports the Windows heap APIs used by static CRT builds and allocation functions imported by dynamic CRT builds. Pre-existing blocks and private heaps continue to use Windows. `HeapSize` reports a pool block's slot size, which can exceed the requested size.
+
+The game hooks use runtime type information, PE function ranges and instruction decoding. The installer checks the relevant layouts and prepares each group of patch sites before writing. Generated bridges and trampolines become executable after construction. Install the proxy before launch so simulation threads are not running during these changes.
 
 ## Control behavior prefetching (`FA_CB_OPT`)
 
-This optional accelerator replaces `ControlBehaviorManager::update` of Factorio 2.x with a batched, three-stage AMAC (Asynchronous Memory Access Chaining) prefetch pipeline. It is off by default, and its effect has not been measured on Windows yet.
-
-No PDB and no fixed addresses are needed. The class is found by its C++ type information (RTTI), and the machine code of its update function is decoded to recover the field offsets and virtual-table index. Only the entry in the virtual table is replaced; the code of the game stays as it is. Before replacing it, a small interpreter runs the native function on made-up behavior lists. It has to update every behavior once and in order, finish each claimed batch with the same arguments as the replacement, and do nothing else. A game version that changes any of this is not replaced. If `FA_CB_OPT` is enabled and the update function is not supported, the allocator prints `[FA-WIN] warn: FA_CB_OPT has no effect, the update function of this program is not supported` to `stderr` at startup even without `FA_STATS=1`. Factorio 1.1 has no matching manager update function.
+The default mode replaces the virtual table entry for `ControlBehaviorManager::update` with a batched, three-stage prefetch pipeline. Before making that change, a small interpreter runs the decoded native update on synthetic behavior lists. It checks update order, arguments and batch completion. If validation fails, the original worker stays active and the allocator prints a warning even with statistics off.
 
 ### Pipeline and dispatch
 
@@ -31,11 +36,31 @@ Batches with at most `D1` behaviors skip the pipeline and use regular virtual di
 
 | `FA_CB_OPT` | Behavior |
 | :---: | :--- |
-| `0` | Original Factorio worker (default). |
+| `0` | Original Factorio worker. |
 | `1` | Batched prefetching, using temporal `PREFETCHT0` hints for the behavior body. |
-| `2` | Batched prefetching, using non-temporal `PREFETCHNTA` body reads and temporal pointer and network hints. |
+| `2` | Default on Windows. Batched prefetching using non-temporal `PREFETCHNTA` body reads and temporal pointer and network hints. |
 | `3` | Batching alone, a baseline for measuring the effect of prefetching. |
 
 ### Mode 2 state write hints
 
 Mode 2 can replace the last body read hint with a write hint (`PREFETCHW`) at the state byte of the behavior. This requires CPU support for `PRFCHW` and a decoded state offset between `0x1c0` and `0x1ff`, at least 64 bytes after each wire field. Otherwise the read hint is used. Set `FA_CB_PREFETCHW=0` to disable the write hint.
+
+## Electric networks
+
+The energy hooks require AVX2 and matching `ElectricSourceGroup::getDemand` and `useDemand` implementations. The default settings work together.
+
+- `FA_EN_OPT=1` selects prefetching for the dense demand path. Four-source calculations keep multiplication and addition separate under partial power to preserve Factorio's rounding.
+- `FA_EN_SPARSE=1` records changed blocks during demand calculation. At full power, eligible groups can update just those blocks. If the log is unavailable, the inputs change or more than 25% of the blocks change, the group can fall back to a dense update.
+- `FA_EN_WINDOW=1` divides demand calculations between the calling thread and one helper. A window needs at least two eligible groups with non-overlapping buffers and at least 4,096 sources by default. Work is assigned largest group first. The caller consumes results in game traversal order and rechecks the input ranges before reuse.
+
+Sparse replay and parallel windows run within `ElectricNetworkManager::update`. They can request the shared demand hooks independently. See [diagnostic counters](TROUBLESHOOTING.md#verifying-energy-updates) for verification modes.
+
+## Entity updates
+
+With `FA_EOL_OPT=2`, the installer checks eight entity update loops. Each bridge prefetches upcoming nodes and entity data while updates stay on the main thread. A positive `FA_EOL_MASK` selects a subset using the [documented bit positions](CONFIGURATION.md#optional-features). If any selected loop fails validation, the group stays native.
+
+## Radar
+
+Both radar hooks require BMI2. On Windows, `FA_RADAR_OPT=1` replaces `Util::mortonIndex` with a `PDEP` implementation that interleaves coordinate bits. `FA_RADAR_SCAN=4` searches chart columns in `Radar::scanSector` and breaks ties in Factorio's ring order. A hole in the chart can trigger a retry in ring order. Invalid pending-sector ranges fall back to the original search.
+
+The [Factorio correctness scenario](../tests/README.md#factorio-2128-correctness-checks) compares selected energy values, research progress and radar events against unmodified Windows Factorio.
