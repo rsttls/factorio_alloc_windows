@@ -53,9 +53,9 @@ All optimal settings are enabled by default. Override them at runtime for tuning
 | `FA_CB_D2` | `10` | Stage 1 lookahead distance in behaviors. |
 | `FA_CB_D3` | `4` | Stage 2 lookahead distance in behaviors. |
 | `FA_EN_OPT` | `0` | Bit-identical AVX2 `ElectricSourceGroup::getDemand` / `useDemand` detours (`0`–`3`; `1` recommended). Requires AVX2. |
-| `FA_EN_SPARSE` | `0` | Sparse full-power energy replay scoped to `ElectricNetworkManager::update` (`0`–`3`; `1` recommended). |
+| `FA_EN_SPARSE` | `0` | Sparse full-power energy replay scoped to `ElectricNetworkManager::update` (`0` off, `1` replay with prefetch, `2` verify the log and run the dense update, `3` replay without prefetch). |
 | `FA_EN_SPARSE_THRESH` | `25` | Maximum changed block percentage (`1`–`100`) for sparse replay. |
-| `FA_EN_WINDOW` | `0` | Network-scoped parallel `getDemand` window via Win32 worker threads + `RtlWaitOnAddress` (`0`–`5`; `1` = 2-way LPT recommended). |
+| `FA_EN_WINDOW` | `0` | Network-scoped parallel `getDemand` window via Win32 worker threads + `RtlWaitOnAddress` (`0` off, `1` two threads, `2` check predicted order without dispatch, `3` two threads with serial verification, `4` three threads, `5` four threads). |
 | `FA_EN_WINDOW_MIN` | `4096` | Minimum total sources per window to dispatch in parallel. |
 | `FA_EOL_OPT` | `0` | Synchronous main-thread AMAC inner-loop prefetch bridges (`1` = 6-list, `2` = 8-list recommended, `3` = 8-list deep). |
 | `FA_EOL_MASK` | `0` | Optional bitmask override (decimal or `0x` hex, bits `0`–`7`) for `FA_EOL_OPT`. |
@@ -63,6 +63,10 @@ All optimal settings are enabled by default. Override them at runtime for tuning
 | `FA_RADAR_SCAN` | `0` | `Radar::scanSector` sector search geometry optimization (`1` = ordered, `2` = shadow verifier, `3` = ordered+pf, `4` = columns-first recommended, `5` = columns-first+pf). Requires BMI2. |
 
 The lookaheads are nonnegative and ordered `D1 >= D2 >= D3`. Values outside this order are clamped. Batches of length `D1` or less skip the pipeline.
+
+The energy options share AVX2 demand hooks. A window or sparse replay can activate the hooks even when `FA_EN_OPT=0`. Set `FA_EN_OPT=0`, `FA_EN_SPARSE=0` and `FA_EN_WINDOW=0` together to disable energy changes while keeping the other preset options.
+
+Use `FA_STATS=2` to check the `[FA-WIN] opts` line at exit. The `on` fields show installed hooks. The `n` field counts entity bridges. In `FA_EN_SPARSE=2`, the `sp` counters compare recorded changes with the buffers at use time. In `FA_EN_WINDOW=3`, the `enw` counters compare parallel results with a serial scan before reuse. Check that `checked` is positive and `mismatch` is zero. Small networks may stay below `FA_EN_WINDOW_MIN`.
 
 ### Other Windows programs
 

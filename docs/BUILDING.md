@@ -4,7 +4,7 @@
 
 ## Building (Windows x64)
 
-Building requires only the Windows SDK / MSVC or MinGW-w64. The DLL links only `kernel32.dll`.
+Building requires only the Windows SDK / MSVC or MinGW-w64. MinGW builds can also import the Windows C runtime (`msvcrt.dll`).
 
 ### Drop-in `version.dll` proxy (recommended)
 
