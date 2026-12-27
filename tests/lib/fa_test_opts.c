@@ -234,9 +234,61 @@ static int test_priority_table(void) {
     return 0;
 }
 
+static int test_radar(void) {
+    typedef struct {
+        FaChartCol *cols;
+        int32_t lo, hi;
+        uint64_t *beg, *end;
+    } TestChart;
+    uint64_t bits[8] = {0}, times[9] = {0};
+    const uint64_t *entries[9];
+    FaChartCol cols[3];
+    for (int i = 0; i < 9; i++) entries[i] = &times[i];
+    for (int i = 0; i < 3; i++) {
+        cols[i].entries = entries + 3*i;
+        cols[i].y_lo = -3;
+        cols[i].y_hi = 0;
+    }
+    TestChart chart = {cols, -3, 0, bits + 1, bits};
+    uint32_t dims[2] = {512,512};
+    void *surf = dims, *radar = &surf;
+    fa_radar_scan.mgs_h_off = 4;
+    fa_radar_scan.chart_cols_off = offsetof(TestChart, cols);
+    fa_radar_scan.chart_xlo_off = offsetof(TestChart, lo);
+    fa_radar_scan.chart_xhi_off = offsetof(TestChart, hi);
+    fa_radar_scan.chart_req_beg_off = offsetof(TestChart, beg);
+    fa_radar_scan.chart_req_end_off = offsetof(TestChart, end);
+    fa_rscan_init_tables();
+    uint64_t center = fa_rscan_pack_pos(-2, -2);
+    FaRadarScanResult out;
+    for (int i = 0; i < 4; i++) {
+        void (__cdecl *scan)(const uint8_t *, const uint8_t *, uint64_t, int32_t, FaRadarScanResult *) =
+            i == 0 ? fa_rscan_ordered_live : i == 1 ? fa_rscan_ordered_pf_live :
+            i == 2 ? fa_rscan_columns_live : fa_rscan_columns_pf_live;
+        chart.beg = bits + 1;
+        chart.end = bits;
+        scan((const uint8_t *)&chart, (const uint8_t *)&radar, center, 1, &out);
+        OPT_CHECK(out.kind == 2);
+        chart.beg = bits;
+        chart.end = bits + 8;
+        entries[0] = &times[0];
+        bits[0] = 0;
+        scan((const uint8_t *)&chart, (const uint8_t *)&radar, center, 1, &out);
+        OPT_CHECK(out.kind == 0 && out.pos == center);
+        entries[0] = NULL;
+        scan((const uint8_t *)&chart, (const uint8_t *)&radar, center, 1, &out);
+        OPT_CHECK(out.kind == 1 && out.pos == fa_rscan_pack_pos(-3, -3));
+        bits[0] = 1ULL << 51; // zigzag(-3) = 5, interleave(5, 5) = 51
+        scan((const uint8_t *)&chart, (const uint8_t *)&radar, center, 1, &out);
+        OPT_CHECK(out.kind == 0 && out.pos == center);
+    }
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_priority_table();
+    if (!err && fa_has_bmi2()) err = test_radar();
     if (err || !fa_has_avx2()) return err;
     err = test_energy();
     if (!err) err = test_workers();

@@ -2275,6 +2275,28 @@ static int discover_radar_scan(FaRadarScanInfo *out) {
         return 0;
     }
 
+    // The bridge reads the caller's four home slots above the return
+    // address. Verify the saved radar pointer, eight pushes and local frame.
+    static const uint8_t frame[] = {
+        0x48,0x89,0x4c,0x24,0x08, 0x53,0x55,0x56,0x57,
+        0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57, 0x48,0x83,0xec
+    };
+    if (memcmp(sc, frame, sizeof(frame)) || sc[sizeof(frame)] >= 128 ||
+        sc[sizeof(frame)] % 16 != 8 || radar_slot != 8U * 8 + sc[sizeof(frame)] + 8U ||
+        radius_slot != radar_slot + 8 || sel_slot != radius_slot + 8 || chart_slot != sel_slot + 8 ||
+        miss_slot < 32 || (miss_slot & 7U) || miss_slot + 8 > sc[sizeof(frame)] ||
+        (ent_surf_off & 7U) || (surf_mgs_off & 7U) || mgs_h_off != mgs_w_off + 4 ||
+        chart_cols + 8 != chart_xlo || (chart_req_beg & 7U) ||
+        hook_addr > scan + slen - 32 || sel_exit < hook_addr + 32 ||
+        sel_exit > scan + slen - 32 || miss_exit < sel_exit + 32) return 0;
+
+    // Both exits pass the same chart request arguments. A different target
+    // or selected-position slot means this bridge cannot replay the call.
+    const uint8_t *sel = (const uint8_t *)sel_exit;
+    if (memcmp(sel, "\x45\x8b\xc2\x48\x8d\x94\x24", 7) ||
+        fa_read_u32(sel + 7) != sel_slot || memcmp(sel + 11, "\x49\x8b\xc9\xe8", 4) ||
+        sel_exit + 19 + (int32_t)fa_read_u32(sel + 15) != req_addr) return 0;
+
     // Measure whole-instruction hook_len >= 14 at hook_addr (must have zero RIP-rel insns)
     size_t hlen = 0;
     while (hlen < 14U) {
@@ -2294,15 +2316,17 @@ static int discover_radar_scan(FaRadarScanInfo *out) {
         sl += ins.len;
     }
 
-    // Verify no branch in scanSector targets interior of hook_addr..hook_addr+hlen
+    // Do not relocate any bytes another branch can enter midway.
     pos = 0;
     while (pos < slen) {
         X86Insn ins;
-        if (!x86_decode_insn(sc + pos, slen - pos, &ins) || ins.len == 0) break;
+        if (!x86_decode_insn(sc + pos, slen - pos, &ins) || ins.len == 0) return 0;
         size_t next = pos + ins.len;
         if (ins.is_branch && ins.has_imm) {
             uintptr_t tgt = (uintptr_t)((intptr_t)(scan + next) + (intptr_t)ins.imm);
-            if (tgt > hook_addr && tgt < hook_addr + hlen) return 0;
+            if ((tgt > hook_addr && tgt < hook_addr + hlen) ||
+                (tgt > sel_exit && tgt < sel_exit + sl) ||
+                (tgt > miss_exit && tgt < miss_exit + 16)) return 0;
         }
         pos = next;
     }

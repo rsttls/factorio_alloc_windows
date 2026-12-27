@@ -49,7 +49,7 @@ static FA_ALIGNED(64) uint16_t rscan_path_u16[FA_RSCAN_MAX];
 static FA_ALIGNED(64) uint16_t rscan_rank[FA_RSCAN_D][FA_RSCAN_D];
 static int rscan_tables_ready;
 static FaRscanStats rscan_stats;
-static uint32_t rscan_diag_tid;
+static volatile LONG rscan_diag_tid;
 
 static FA_TLS FaRscanShadowTls tls_rscan_shadow;
 #ifdef FA_TLS_GET
@@ -128,8 +128,8 @@ static inline int fa_rscan_prepare(const uint8_t *chart, const uint8_t *radar,
     int64_t y1 = (int64_t)cy + (int64_t)r;
 
     if (x0 < -67108864LL || x1 > 67108863LL || y0 < -67108864LL || y1 > 67108863LL ||
-        (x0 << 5) < min_tx || ((x1 << 5) + 31LL) >= max_tx ||
-        (y0 << 5) < min_ty || ((y1 << 5) + 31LL) >= max_ty) {
+        (x0 * 32) < min_tx || ((x1 * 32) + 31LL) >= max_tx ||
+        (y0 * 32) < min_ty || ((y1 * 32) + 31LL) >= max_ty) {
         return 0;
     }
 
@@ -150,7 +150,11 @@ static inline int fa_rscan_prepare(const uint8_t *chart, const uint8_t *radar,
 
     const uint64_t *req_b = (const uint64_t *)fa_rscan_read_ptr_at(chart, fa_radar_scan.chart_req_beg_off);
     const uint64_t *req_e = (const uint64_t *)fa_rscan_read_ptr_at(chart, fa_radar_scan.chart_req_end_off);
-    uint64_t words = (req_b == req_e) ? 0ULL : (uint64_t)(((intptr_t)req_e - (intptr_t)req_b) >> 3);
+    // Never turn a reversed or partial range into a huge unsigned word count.
+    uintptr_t bytes = (uintptr_t)req_e - (uintptr_t)req_b;
+    if ((uintptr_t)req_e < (uintptr_t)req_b || (bytes && !req_b) ||
+        ((uintptr_t)req_b | bytes) % sizeof(uint64_t)) return 0;
+    uint64_t words = bytes / sizeof(uint64_t);
 
     *out_bits  = req_b;
     *out_words = words;
@@ -381,8 +385,8 @@ FA_BMI2_FN
 static void __cdecl fa_rscan_shadow_enter(const uint8_t *chart, const uint8_t *radar,
                                           uint64_t packed_center, int32_t r) {
     uint32_t tid = GetCurrentThreadId();
-    if (rscan_diag_tid == 0) rscan_diag_tid = tid;
-    if (tid != rscan_diag_tid) {
+    LONG owner = InterlockedCompareExchange(&rscan_diag_tid, (LONG)tid, 0);
+    if (owner && tid != (uint32_t)owner) {
         fa_simd_atomic_fetch_add_u64_relaxed(&rscan_stats.other_tid, 1ULL);
         tls_rscan_shadow.active = 0;
         return;
