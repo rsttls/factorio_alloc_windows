@@ -434,7 +434,6 @@ static int               cb_write_active;
 static FaEnInfo          fa_en;
 static int               en_detour_active;
 static int               en_sparse_active;
-static int               en_window_diag_active;
 static int               en_window_par_active;
 
 static FaEolInfo         fa_eol;
