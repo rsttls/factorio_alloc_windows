@@ -89,8 +89,9 @@ static void install_radar_detour(void) {
         return;
     }
     if (cfg_radar_opt == 1) {
-        if (fa_radar.func_len >= sizeof(fa_radar_inplace_stub) &&
-            fa_patch_inplace(fa_radar.addr, fa_radar_inplace_stub, sizeof(fa_radar_inplace_stub))) {
+        FaPatch patch = {fa_radar.addr, {0}, sizeof(fa_radar_inplace_stub), 0};
+        memcpy(patch.bytes, fa_radar_inplace_stub, patch.size);
+        if (fa_radar.func_len >= patch.size && fa_apply_patches(&patch, 1)) {
             radar_opt_active = 1;
         }
     } else if (cfg_radar_opt == 2) {
@@ -98,6 +99,9 @@ static void install_radar_detour(void) {
         if (!orig_morton_index) return;
         if (fa_patch_entry_jmp(fa_radar.addr, (void *)(uintptr_t)fa_morton_index_diag)) {
             radar_opt_active = 1;
+        } else {
+            VirtualFree((void *)(uintptr_t)orig_morton_index, 0, MEM_RELEASE);
+            orig_morton_index = NULL;
         }
     } else if (cfg_radar_opt == 3) {
         if (fa_patch_entry_jmp(fa_radar.addr, (void *)(uintptr_t)fa_morton_index_bmi2)) {

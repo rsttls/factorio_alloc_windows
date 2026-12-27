@@ -401,11 +401,7 @@ static uint32_t __cdecl fa_eol_acoll_d3(void *s, void **it) { return eol_simple_
 static uint32_t __cdecl fa_eol_radar_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, 0xb8, 0); }
 static uint32_t __cdecl fa_eol_radar_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, 0xb8, 1); }
 
-static int install_eol_one_bridge(const FaEolBridge *b, void *c_loop_fn) {
-    if (!b || !b->valid || !c_loop_fn) return 0;
-    uint8_t *br = fa_alloc_exec_slot(b->entry_addr, 64U);
-    if (!br) return 0;
-
+static void build_eol_bridge(const FaEolBridge *b, void *c_loop_fn, uint8_t *br) {
     size_t o = 0;
     // Win64 ABI: sub rsp, 0x20; mov rcx, sent; mov rdx, iter; movabs rax, fn; call rax; add rsp, 0x20
     if (b->kind == 2U) {
@@ -441,10 +437,8 @@ static int install_eol_one_bridge(const FaEolBridge *b, void *c_loop_fn) {
     }
     br[o++] = 0xff; br[o++] = 0x25; br[o++] = 0; br[o++] = 0; br[o++] = 0; br[o++] = 0;
     uint64_t ex = (uint64_t)b->exit_addr;
-    memcpy(br + o, &ex, 8); o += 8;
-    FlushInstructionCache(GetCurrentProcess(), br, o);
+    memcpy(br + o, &ex, 8);
 
-    return fa_patch_entry_jmp(b->entry_addr, br);
 }
 
 static void install_eol_opt_detours(void) {
@@ -479,11 +473,21 @@ static void install_eol_opt_detours(void) {
         (void *)(uintptr_t)fa_eol_acoll_d3,
         (void *)(uintptr_t)fa_eol_radar_d3
     };
-    int ok = 0;
+    uint8_t *page = fa_alloc_exec_page(fa_eol.addr, 4096);
+    if (!page) return;
+    FaPatch patches[EOL_NUM_BRIDGES];
+    int count = 0;
     for (int i = 0; i < EOL_NUM_BRIDGES; i++) {
-        if ((mask & (1 << i)) && br[i].valid) {
-            ok += install_eol_one_bridge(&br[i], deep ? fns_d3[i] : fns_d2[i]);
-        }
+        if (!(mask & (1 << i))) continue;
+        if (!br[i].valid) goto fail;
+        uint8_t *stub = page + i * 64;
+        build_eol_bridge(&br[i], deep ? fns_d3[i] : fns_d2[i], stub);
+        patches[count++] = fa_jump_patch(br[i].entry_addr, (uintptr_t)stub);
     }
-    eol_opt_count = ok;
+    if (fa_seal_code(page, 4096) && fa_apply_patches(patches, count)) {
+        eol_opt_count = count;
+        return;
+    }
+fail:
+    VirtualFree(page, 0, MEM_RELEASE);
 }

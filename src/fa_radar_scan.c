@@ -548,15 +548,11 @@ static int fa_rscan_install_mode(const FaRadarScanInfo *info, int mode) {
         rs_emit_jmp_abs(page, &pos, info->missing_exit);
     }
 
-    FlushInstructionCache(GetCurrentProcess(), page, pos);
-    if (!fa_patch_entry_jmp(info->hook_addr, page)) return 0;
-
+    FaPatch patches[3];
+    patches[0] = fa_jump_patch(info->hook_addr, (uintptr_t)page);
     if (mode == 2) {
-        // Patch selected_exit (kind=0, pos=[rsp+sel_slot]) and missing_exit (kind=1, pos=[rsp+miss_slot])
-        uint8_t *sel_stub = fa_alloc_exec_slot(info->selected_exit, 96U);
-        uint8_t *miss_stub = fa_alloc_exec_slot(info->missing_exit, 96U);
-        if (!sel_stub || !miss_stub) return 0;
-
+        uint8_t *sel_stub = page + 512;
+        uint8_t *miss_stub = page + 768;
         size_t sp = 0;
         uint8_t sv_in[4] = { 0x48, 0x83, 0xec, 0x30 };
         rs_emit(sel_stub, &sp, sv_in, 4);
@@ -571,7 +567,7 @@ static int fa_rscan_install_mode(const FaRadarScanInfo *info, int mode) {
         rs_emit(sel_stub, &sp, "\x48\x83\xc4\x30", 4);
         rs_emit(sel_stub, &sp, info->sel_orig, info->sel_len);
         rs_emit_jmp_abs(sel_stub, &sp, info->sel_resume);
-        FlushInstructionCache(GetCurrentProcess(), sel_stub, sp);
+
 
         size_t mp = 0;
         rs_emit(miss_stub, &mp, sv_in, 4);
@@ -588,12 +584,12 @@ static int fa_rscan_install_mode(const FaRadarScanInfo *info, int mode) {
         rs_emit(miss_stub, &mp, info->miss_orig, 11);
         rs_emit_call_abs(miss_stub, &mp, info->req_chunk_addr);
         rs_emit_jmp_abs(miss_stub, &mp, info->miss_resume);
-        FlushInstructionCache(GetCurrentProcess(), miss_stub, mp);
-
-        if (!fa_patch_entry_jmp(info->selected_exit, sel_stub) ||
-            !fa_patch_entry_jmp(info->missing_exit, miss_stub)) {
-            return 0;
-        }
+        patches[1] = fa_jump_patch(info->selected_exit, (uintptr_t)sel_stub);
+        patches[2] = fa_jump_patch(info->missing_exit, (uintptr_t)miss_stub);
+    }
+    if (!fa_seal_code(page, 4096) || !fa_apply_patches(patches, mode == 2 ? 3 : 1)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return 0;
     }
     return 1;
 }

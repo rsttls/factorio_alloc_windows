@@ -1400,10 +1400,6 @@ decode_modrm:
 // ============================================================================
 // Windows Executable Memory & Trampoline / Patch Infrastructure
 // ============================================================================
-static uint8_t *fa_exec_page;
-static size_t   fa_exec_off;
-static volatile int32_t fa_exec_lock;
-
 static uint8_t *fa_alloc_exec_page(uintptr_t near_addr, size_t size) {
     size_t rsz = (size + 4095ULL) & ~4095ULL;
     if (rsz == 0) rsz = 4096ULL;
@@ -1419,7 +1415,7 @@ static uint8_t *fa_alloc_exec_page(uintptr_t near_addr, size_t size) {
                 if (cand >= (uintptr_t)mbi.BaseAddress &&
                     cand + rsz <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize) {
                     void *p = VirtualAlloc((LPVOID)cand, rsz, MEM_RESERVE | MEM_COMMIT,
-                                           PAGE_EXECUTE_READWRITE);
+                                           PAGE_READWRITE);
                     if (p) return (uint8_t *)p;
                 }
             }
@@ -1428,124 +1424,112 @@ static uint8_t *fa_alloc_exec_page(uintptr_t near_addr, size_t size) {
             cur = next;
         }
     }
-    return (uint8_t *)VirtualAlloc(NULL, rsz, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    return (uint8_t *)VirtualAlloc(NULL, rsz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
-static uint8_t *fa_alloc_exec_slot(uintptr_t near_addr, size_t need) {
-    need = (need + 15ULL) & ~15ULL;
-    if (need > 4096ULL) return fa_alloc_exec_page(near_addr, need);
-    if (!fa_lock(&fa_exec_lock)) return NULL;
-    if (!fa_exec_page || fa_exec_off + need > 4096ULL) {
-        uint8_t *pg = fa_alloc_exec_page(near_addr, 4096ULL);
-        if (!pg) {
-            fa_unlock(&fa_exec_lock);
-            return NULL;
+static int fa_seal_code(void *page, size_t size) {
+    DWORD old;
+    return VirtualProtect(page, size, PAGE_EXECUTE_READ, &old) &&
+           FlushInstructionCache(GetCurrentProcess(), page, size);
+}
+
+typedef struct {
+    uintptr_t addr;
+    uint8_t bytes[48];
+    size_t size;
+    int data;
+} FaPatch;
+
+static FaPatch fa_jump_patch(uintptr_t addr, uintptr_t target) {
+    FaPatch p = {addr, {0xff, 0x25}, 14, 0};
+    memcpy(p.bytes + 6, &target, sizeof(target));
+    return p;
+}
+
+// Startup only. Prepare every affected page before changing any site, including
+// the manager's vtable slot. Restore each page's own protection on every exit.
+static int fa_apply_patches(const FaPatch *patches, size_t count) {
+    struct { void *base; DWORD prot; } pages[16];
+    size_t n = 0;
+    int ok = 0;
+    if (!count || count > 8) return 0;
+    for (size_t i = 0; i < count; i++) {
+        const FaPatch *p = patches + i;
+        if (!p->addr || !p->size || p->size > sizeof(p->bytes) || p->addr > UINTPTR_MAX - p->size ||
+            (p->data && (p->size != 8 || (p->addr & 7U)))) goto restore;
+        for (size_t j = 0; j < i; j++) {
+            if (p->addr < patches[j].addr + patches[j].size &&
+                patches[j].addr < p->addr + p->size) goto restore;
         }
-        fa_exec_page = pg;
-        fa_exec_off = 0;
+        uintptr_t last = (p->addr + p->size - 1) & ~4095ULL;
+        for (uintptr_t page = p->addr & ~4095ULL; ; page += 4096) {
+            size_t j = 0;
+            while (j < n && pages[j].base != (void *)page) j++;
+            if (j == n) {
+                pages[n].base = (void *)page;
+                DWORD prot = p->data ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+                if (!VirtualProtect((void *)page, 4096, prot, &pages[n].prot)) goto restore;
+                n++;
+            }
+            if (page == last) break;
+        }
     }
-    uint8_t *slot = fa_exec_page + fa_exec_off;
-    fa_exec_off += need;
-    fa_unlock(&fa_exec_lock);
-    return slot;
-}
-
-static int fa_patch_inplace(uintptr_t addr, const uint8_t *stub, size_t stub_len) {
-    if (!addr || !stub || stub_len == 0) return 0;
-    DWORD old_prot = 0;
-    if (!VirtualProtect((LPVOID)addr, stub_len, PAGE_EXECUTE_READWRITE, &old_prot)) return 0;
-    memcpy((void *)addr, stub, stub_len);
-    VirtualProtect((LPVOID)addr, stub_len, old_prot, &old_prot);
-    FlushInstructionCache(GetCurrentProcess(), (LPCVOID)addr, stub_len);
-    return 1;
+    for (size_t i = 0; i < count; i++) {
+        const FaPatch *p = patches + i;
+        if (p->data) fa_atomic_store_u64((volatile uint64_t *)p->addr, fa_read_u64(p->bytes));
+        else {
+            memcpy((void *)p->addr, p->bytes, p->size);
+            FlushInstructionCache(GetCurrentProcess(), (void *)p->addr, p->size);
+        }
+    }
+    ok = 1;
+restore:
+    while (n) {
+        DWORD ignored;
+        n--;
+        if (!VirtualProtect(pages[n].base, 4096, pages[n].prot, &ignored)) {
+            static const char msg[] = "[FA-WIN] warn: unable to restore page protection\n";
+            write_stderr_raw(msg, sizeof(msg) - 1);
+        }
+    }
+    return ok;
 }
 
 static int fa_patch_entry_jmp(uintptr_t addr, void *target) {
-    uint8_t stub[14] = { 0xff, 0x25, 0, 0, 0, 0 };
-    uint64_t taddr = (uint64_t)(uintptr_t)target;
-    memcpy(stub + 6, &taddr, 8);
-    return fa_patch_inplace(addr, stub, sizeof(stub));
+    FaPatch p = fa_jump_patch(addr, (uintptr_t)target);
+    return fa_apply_patches(&p, 1);
 }
 
-// Builds a relocated trampoline executing >= 14 bytes of the prologue then jumping back
+// All supported prologues are straight-line. Reject any control flow rather
+// than relocating a branch into the overwritten part of the original code.
 static void *fa_build_trampoline(uintptr_t addr, size_t func_len) {
-    if (!addr || func_len < 14U) return NULL;
-    const uint8_t *code = (const uint8_t *)addr;
-    size_t copy_len = 0;
-    while (copy_len < 14U) {
-        X86Insn ins;
-        if (!x86_decode_insn(code + copy_len, func_len - copy_len, &ins) || ins.len == 0) {
-            return NULL;
-        }
-        copy_len += ins.len;
-    }
-    if (copy_len > 64U) return NULL;
-
-    uint8_t *slot = fa_alloc_exec_slot(addr, 128U);
+    if (!addr || func_len < 14) return NULL;
+    uint8_t *slot = fa_alloc_exec_page(addr, 4096);
     if (!slot) return NULL;
-
-    size_t src = 0, dst = 0;
-    while (src < copy_len) {
+    size_t pos = 0;
+    while (pos < 14) {
         X86Insn ins;
-        if (!x86_decode_insn(code + src, copy_len - src, &ins) || ins.len == 0) {
-            return NULL;
+        const uint8_t *src = (const uint8_t *)(addr + pos);
+        if (!x86_decode_insn(src, func_len - pos, &ins) || !ins.len || ins.is_branch ||
+            ins.pfx_other || ins.has_lock) goto fail;
+        memcpy(slot + pos, src, ins.len);
+        if (ins.is_rip_rel) {
+            if (!ins.has_disp || ins.has_imm || ins.len < 4) goto fail;
+            uintptr_t target = addr + pos + ins.len + ins.disp;
+            if (target - addr < 14) goto fail;
+            intptr_t rel = (intptr_t)target - (intptr_t)(slot + pos + ins.len);
+            if (rel < INT32_MIN || rel > INT32_MAX) goto fail;
+            int32_t disp = (int32_t)rel;
+            memcpy(slot + pos + ins.len - 4, &disp, 4);
         }
-        uintptr_t src_ip = addr + src;
-        uintptr_t dst_ip = (uintptr_t)(slot + dst);
-        if (ins.op_class == 1 && (ins.op == 0xe8 || ins.op == 0xe9) && ins.has_imm) {
-            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.imm);
-            intptr_t rel = (intptr_t)target - (intptr_t)(dst_ip + 5U);
-            if (rel < INT32_MIN || rel > INT32_MAX) return NULL;
-            slot[dst] = ins.op;
-            int32_t r32 = (int32_t)rel;
-            memcpy(slot + dst + 1, &r32, 4);
-            dst += 5U;
-        } else if (ins.op_class == 2 && (ins.op & 0xf0U) == 0x80U && ins.has_imm) {
-            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.imm);
-            intptr_t rel = (intptr_t)target - (intptr_t)(dst_ip + 6U);
-            if (rel < INT32_MIN || rel > INT32_MAX) return NULL;
-            slot[dst] = 0x0f;
-            slot[dst + 1] = ins.op;
-            int32_t r32 = (int32_t)rel;
-            memcpy(slot + dst + 2, &r32, 4);
-            dst += 6U;
-        } else if (ins.is_branch && ins.op_class == 1 && (ins.op == 0xeb || (ins.op >= 0x70 && ins.op <= 0x7f))) {
-            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.imm);
-            if (target < addr || target >= addr + copy_len) return NULL;
-            memcpy(slot + dst, code + src, ins.len);
-            dst += ins.len;
-        } else if (ins.is_rip_rel && ins.has_disp) {
-            memcpy(slot + dst, code + src, ins.len);
-            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.disp);
-            intptr_t rel = (intptr_t)target - (intptr_t)(dst_ip + ins.len);
-            if (rel < INT32_MIN || rel > INT32_MAX) return NULL;
-            int32_t r32 = (int32_t)rel;
-            // RIP-rel disp32 sits immediately before any immediate (here 0 or 1/4 bytes)
-            size_t disp_off = (size_t)ins.len - 4U;
-            if (ins.has_imm) {
-                if (ins.op == 0x80 || ins.op == 0x83 || ins.op == 0xc0 || ins.op == 0xc1 ||
-                    ins.op == 0xc6 || ins.op == 0x6b || ins.op == 0x3a || ins.op == 0x0f) {
-                    disp_off -= 1U;
-                } else {
-                    disp_off -= 4U;
-                }
-            }
-            memcpy(slot + dst + disp_off, &r32, 4);
-            dst += ins.len;
-        } else {
-            memcpy(slot + dst, code + src, ins.len);
-            dst += ins.len;
-        }
-        src += ins.len;
+        pos += ins.len;
     }
-
-    uint8_t back[14] = { 0xff, 0x25, 0, 0, 0, 0 };
-    uint64_t resume = (uint64_t)(addr + copy_len);
-    memcpy(back + 6, &resume, 8);
-    memcpy(slot + dst, back, 14);
-    dst += 14U;
-    FlushInstructionCache(GetCurrentProcess(), slot, dst);
-    return (void *)slot;
+    FaPatch back = fa_jump_patch((uintptr_t)(slot + pos), addr + pos);
+    memcpy(slot + pos, back.bytes, back.size);
+    if (fa_seal_code(slot, pos + back.size)) return slot;
+fail:
+    VirtualFree(slot, 0, MEM_RELEASE);
+    return NULL;
 }
 
 // ============================================================================

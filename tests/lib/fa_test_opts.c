@@ -182,9 +182,34 @@ static int test_workers(void) {
     return 0;
 }
 
+static int test_patches(void) {
+    uint8_t *page = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    OPT_CHECK(page && VirtualAlloc(page, 4096, MEM_COMMIT, PAGE_READWRITE));
+    memset(page, 0x90, 32);
+    page[0] = 0xeb;
+    page[1] = 0;
+    OPT_CHECK(!fa_build_trampoline((uintptr_t)page, 32));
+    page[0] = page[1] = 0x90;
+    OPT_CHECK(fa_seal_code(page, 4096));
+    FaPatch patches[2];
+    patches[0] = fa_jump_patch((uintptr_t)page, (uintptr_t)page + 32);
+    patches[1] = fa_jump_patch((uintptr_t)page + 4096, (uintptr_t)page + 32);
+    OPT_CHECK(!fa_apply_patches(patches, 2) && page[0] == 0x90);
+    MEMORY_BASIC_INFORMATION mbi;
+    OPT_CHECK(VirtualQuery(page, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_EXECUTE_READ);
+    patches[1].addr = (uintptr_t)page + 4;
+    OPT_CHECK(!fa_apply_patches(patches, 2) && page[0] == 0x90);
+    patches[1].addr = (uintptr_t)page + 16;
+    OPT_CHECK(fa_apply_patches(patches, 2) && page[0] == 0xff && page[16] == 0xff);
+    OPT_CHECK(VirtualQuery(page, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_EXECUTE_READ);
+    VirtualFree(page, 0, MEM_RELEASE);
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
-    if (!fa_has_avx2()) return 0;
-    int err = test_energy();
+    int err = test_patches();
+    if (err || !fa_has_avx2()) return err;
+    err = test_energy();
     if (!err) err = test_workers();
     en_sp_thread_detach();
     return err;

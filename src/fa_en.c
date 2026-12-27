@@ -1511,13 +1511,12 @@ static void install_en_detours(void) {
         return;
     }
 
-    en_orig_getdemand = (en_getdemand_fn)fa_build_trampoline(fa_en.gd_addr, fa_en.gd_len);
-    en_orig_usedemand = (en_usedemand_fn)fa_build_trampoline(fa_en.ud_addr, fa_en.ud_len);
-    if (!en_orig_getdemand || !en_orig_usedemand) return;
-
-    int want_sparse = (cfg_en_sparse > 0 && fa_en.enm_valid && fa_en.enm_vtable_slot != NULL);
-    int want_enm    = ((cfg_en_sparse > 0 || cfg_en_window > 0) && fa_en.enm_valid && fa_en.enm_vtable_slot != NULL);
-    int want_win    = (cfg_en_window > 0 && want_enm && fa_en.win_valid);
+    int want_sparse = cfg_en_sparse > 0;
+    int want_win = cfg_en_window > 0;
+    int want_enm = want_sparse || want_win;
+    if ((want_win && !fa_en.win_valid) ||
+        (want_enm && (!fa_en.enm_valid || !fa_en.enm_vtable_slot ||
+                      *fa_en.enm_vtable_slot != fa_en.enm_update_addr))) return;
 
     en_getdemand_fn gd_fn = NULL;
     en_usedemand_fn ud_fn = NULL;
@@ -1525,7 +1524,7 @@ static void install_en_detours(void) {
         int do_pf = (cfg_en_sparse != 3);
         gd_fn = do_pf ? fa_esg_gd_sp_pf : fa_esg_gd_sp_nopf;
         ud_fn = do_pf ? fa_esg_ud_sp_pf : fa_esg_ud_sp_nopf;
-    } else if (cfg_en_opt == 1) {
+    } else if (cfg_en_opt == 1 || cfg_en_opt == 0) {
         gd_fn = fa_esg_gd_m1; ud_fn = fa_esg_ud_m1;
     } else if (cfg_en_opt == 2) {
         gd_fn = fa_esg_gd_m2; ud_fn = fa_esg_ud_m2;
@@ -1534,18 +1533,30 @@ static void install_en_detours(void) {
     }
     if (!gd_fn || !ud_fn) return;
 
+    en_orig_getdemand = (en_getdemand_fn)fa_build_trampoline(fa_en.gd_addr, fa_en.gd_len);
+    en_orig_usedemand = (en_usedemand_fn)fa_build_trampoline(fa_en.ud_addr, fa_en.ud_len);
+    FaPatch patches[3];
+    patches[0] = fa_jump_patch(fa_en.gd_addr, (uintptr_t)gd_fn);
+    patches[1] = fa_jump_patch(fa_en.ud_addr, (uintptr_t)ud_fn);
     if (want_enm) {
-        en_orig_enm_upd = (en_enm_upd_fn)(*fa_en.enm_vtable_slot);
-        patch_iat_entry((void **)fa_en.enm_vtable_slot, (void *)(uintptr_t)fa_enm_update_wrap, NULL);
-        if (*fa_en.enm_vtable_slot == (uintptr_t)fa_enm_update_wrap) {
-            if (want_sparse) en_sparse_active = 1;
-            if (want_win) en_window_par_active = 1;
-        }
+        uintptr_t wrapper = (uintptr_t)fa_enm_update_wrap;
+        en_orig_enm_upd = (en_enm_upd_fn)fa_en.enm_update_addr;
+        patches[2].addr = (uintptr_t)fa_en.enm_vtable_slot;
+        patches[2].data = 1;
+        patches[2].size = sizeof(wrapper);
+        memcpy(patches[2].bytes, &wrapper, sizeof(wrapper));
     }
-    if (fa_patch_entry_jmp(fa_en.gd_addr, (void *)(uintptr_t)gd_fn) &&
-        fa_patch_entry_jmp(fa_en.ud_addr, (void *)(uintptr_t)ud_fn)) {
+    if (en_orig_getdemand && en_orig_usedemand && fa_apply_patches(patches, want_enm ? 3 : 2)) {
         en_detour_active = 1;
+        en_sparse_active = want_sparse;
+        en_window_par_active = want_win;
+        return;
     }
+    if (en_orig_getdemand) VirtualFree((void *)(uintptr_t)en_orig_getdemand, 0, MEM_RELEASE);
+    if (en_orig_usedemand) VirtualFree((void *)(uintptr_t)en_orig_usedemand, 0, MEM_RELEASE);
+    en_orig_getdemand = NULL;
+    en_orig_usedemand = NULL;
+    en_orig_enm_upd = NULL;
 }
 
 #if defined(__clang__)
