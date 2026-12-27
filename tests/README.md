@@ -69,6 +69,7 @@ It defines `FA_TESTING`, which enables two test only variables in the allocator:
 | `sym_grouping` | calls of one function share an arena, functions do not, also behind wrappers like those of the static CRT. Every call has its own arena with `FA_SYM=0` and `FA_PC_SHIFT=0` |
 | `decoder_patch` | the decoder of `FA_CB_OPT` finds the fields of the update functions of Factorio 2.0.77 and 2.1.23, a function with one changed byte is refused |
 | `detours_cb` | the workers of `FA_CB_OPT` with these functions in all modes. Every item is updated once, in order and by the function of its class, for many batch sizes and distances |
+| `opts` | Grouped patch failure, truncated priority tables, entity iterator changes and unsupported loops. On AVX2 CPUs it checks rounding, replay fallback, worker ownership and cleanup. On BMI2 CPUs it checks negative radar coordinates, ties, holes and pending sectors. |
 | `process_exit` | the process ends while six threads allocate, also with statistics |
 | `factorio_proxy` | a program named after Factorio imports `version.dll`, Windows loads the proxy and the allocator starts without any variable. All 17 functions of `version.dll` are exported and a version query reaches the real library |
 | `other_program` | another program keeps its heap, the exported functions work, `fa_install_hooks` replaces the heap later |
@@ -77,6 +78,27 @@ It defines `FA_TESTING`, which enables two test only variables in the allocator:
 is filled with a seeded pattern, which is verified before it is freed or reallocated. A
 failing run prints its seed, for example `random_single 123 1000000`, and the same seed
 reproduces it.
+
+## Factorio 2.1.28 scenario
+
+On Linux with Wine, run this optional test from the repository root after building
+`version.dll`. The Windows zip distribution, AVX2 and BMI2 are required.
+
+```bash
+bash tests/factorio.sh ~/tmp/Factorio_2.1.28/bin/x64/factorio.exe
+```
+
+The second argument optionally selects another proxy such as `portable/version.dll`.
+The script copies the executable and configuration template into a new directory under
+`tests/build`, reads the installation's data directory and uses a private scenario,
+mod directory and write path. Set `WINEPREFIX` to select a separate Wine environment.
+
+The game runs the scenario once without the proxy and again with the preset,
+a lower worker threshold, diagnostic verification and the parallel window alone.
+Each run must match the unmodified game's 220 samples of stored energy, research
+and radar progress, plus the coordinates and tick of each scanned sector. The
+script also checks the active hooks and confirms that workers actually ran.
+This checks sampled simulation state and does not establish a full-save checksum.
 
 ## GitHub Actions
 
