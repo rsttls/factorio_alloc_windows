@@ -285,9 +285,44 @@ static int test_radar(void) {
     return 0;
 }
 
+static void **test_iterator;
+static void *test_sentinel, *test_receiver;
+
+static void __cdecl test_update(void *receiver) {
+    test_receiver = receiver;
+    *test_iterator = test_sentinel;
+}
+
+static int test_entities(void) {
+    // Deactivation during an update can unlink the next entity.
+    static uint8_t nodes[2][640];
+    static void *head, *iter;
+    head = nodes[0] + 0xb8;
+    test_iterator = &iter;
+    test_sentinel = &head;
+    *(void **)head = nodes[1] + 0xb8;
+    *(void **)(nodes[1] + 0xb8) = &head;
+    OPT_CHECK(eol_simple_impl(&head, &iter, test_update, 0xb8, 1) == 1);
+    OPT_CHECK(test_receiver == nodes[0] + 0xb0 && iter == &head);
+
+    // Refuse a valid-looking Lab header without the inlined update logic.
+    uint8_t code[128] = {
+        0x48,0x8b,0x06,0x45,0x33,0xff,0x49,0x89,0x06,0x41,0x8b,0xef,0x48,0x3b,0xc6,0x0f,0x84,
+        64,0,0,0
+    };
+    FaEolInfo info = {0};
+    FaEolSyms syms = {0};
+    FaEolBridge bridges[EOL_NUM_BRIDGES];
+    info.addr = info.lab_helper_addr = (uintptr_t)code;
+    info.func_len = info.lab_helper_len = sizeof(code);
+    OPT_CHECK(!fa_eol_find_bridges(&info, &syms, bridges));
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_priority_table();
+    if (!err) err = test_entities();
     if (!err && fa_has_bmi2()) err = test_radar();
     if (err || !fa_has_avx2()) return err;
     err = test_energy();

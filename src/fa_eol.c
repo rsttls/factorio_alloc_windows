@@ -43,9 +43,64 @@ static inline void eol_pf_cb(const uint8_t *cb) {
     if (cb) _mm_prefetch((const char *)(cb + 0x1c0), _MM_HINT_T0);
 }
 
-static inline int eol_insn_len(const uint8_t *code, size_t max_len) {
-    X86Insn ins;
-    return x86_decode_insn(code, max_len, &ins) ? (int)ins.len : 0;
+// A prologue alone cannot identify a list. Require a complete loop with
+// the right iterator store, entity adjustment, prefetch count and back edge.
+static int eol_check_loop(const uint8_t *code, size_t len, uintptr_t base, unsigned kind,
+                          uintptr_t *target, unsigned *lines, unsigned *entity_off) {
+    // Load next, compute node - 8, store next in the mutable iterator,
+    // conditionally clear the receiver and increment the list counter.
+    static const char *const starts[] = {
+        "\x48\x8b\x08\x48\x8d\x50\xf8\x48\x85\xc0\x49\x89\x0c\x24\x49\x0f\x44\xd7\xff\xc7",
+        "\x48\x8b\x08\x48\x8d\x78\xf8\x48\x85\xc0\x49\x89\x0e\x49\x0f\x44\xff\xff\xc5",
+        "\x48\x8b\x08\x48\x8d\x78\xf8\x48\x85\xc0\x49\x89\x0c\x24\x49\x0f\x44\xfe\x41\xff\xc5"
+    };
+    if (kind >= 3) return 0;
+    const char *start = starts[kind];
+    size_t start_len = strlen(start);
+    // Projectile borrows r13 for the null receiver. Its reload is redundant
+    // in the bridge because the Win64 callee preserves the incoming r13.
+    if (!kind && len >= 8 && !memcmp(code, "\x4c\x8b\xee", 3)) {
+        if (memcmp(code + len - 4, "\x4c\x8b\x6d\x40", 4)) return 0;
+        len -= 4;
+    }
+    size_t loop = len;
+    int back = 0, prefetch = 0;
+    unsigned calls = 0, virtuals = 0;
+    *lines = *entity_off = 0;
+    *target = 0;
+    for (size_t pos = 0; pos < len; ) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || !ins.len || ins.is_ret) return 0;
+        size_t next = pos + ins.len;
+        if (len - pos >= start_len && !memcmp(code + pos, start, start_len)) loop = pos;
+        if (ins.op_class == 1 && ins.op == 0xb9 && ins.len == 5 && !prefetch)
+            *lines = fa_read_u32(code + pos + 1);
+        if (!prefetch && ins.op_class == 1 && (ins.op == 0x05 || ins.op == 0x83) &&
+            ins.has_imm && ins.imm < 0 && (ins.op == 0x05 || (ins.rm == 0 && ins.reg == 0)))
+            *entity_off = 0U - (uint32_t)ins.imm;
+        if (ins.op_class == 2 && ins.op == 0x18 && ins.reg == 1 && ins.mem_base == 0) prefetch++;
+        if (ins.op_class == 1 && ins.op == 0xe8) {
+            if (!prefetch) return 0;
+            uintptr_t callee = base + next + ins.imm;
+            if (!calls++) *target = callee;
+        } else if (ins.op_class == 1 && ins.op == 0xff && ins.reg == 2) {
+            if (kind != 1 && (ins.mem_base != 0 || ins.disp != 0x30)) return 0;
+            virtuals++;
+        } else if (ins.is_branch) {
+            if (!ins.has_imm || next + ins.imm > len) return 0;
+            if (loop < len && next + ins.imm == loop &&
+                ((ins.op_class == 1 && ins.op == 0x75) || (ins.op_class == 2 && ins.op == 0x85))) {
+                if (!kind && next != len) return 0;
+                back++;
+            }
+        }
+        pos = next;
+    }
+    if (back != 1 || prefetch != 1 || !*lines) return 0;
+    if (kind == 1) return calls == 2 && virtuals == 2 && *lines == 10;
+    if (kind == 2) return calls == 5 && !virtuals && *lines == 4;
+    return calls + virtuals == 1 && len >= 9 &&
+           !memcmp(code + len - 9, "\x49\x8b\x04\x24\x48\x3b\xc3\x75", 8);
 }
 
 static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t base,
@@ -55,7 +110,7 @@ static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t
         0x48, 0x8b, 0x03, 0x41, 0x8b, 0xff, 0x49, 0x89, 0x04, 0x24, 0x48, 0x3b, 0xc3, 0x74
     };
     int found = 0;
-    int crafting_seen = 0;
+    static const unsigned expected_lines[] = {11, 13, 13, 10, 4, 10, 7, 6};
     for (size_t off = 0; off + 32U <= len; off++) {
         if (memcmp(code + off, inl_pat, 14) != 0) continue;
         int8_t d8 = (int8_t)code[off + 14U];
@@ -64,31 +119,19 @@ static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t
         size_t exit_off = (size_t)(exit_addr - base);
         if (exit_off >= len) continue;
 
-        uintptr_t call_target = 0;
-        int is_vcall_30 = 0;
-        size_t p = off + 15U;
-        while (p < exit_off) {
-            int il = eol_insn_len(code + p, len - p);
-            if (il <= 0) break;
-            if (il == 5 && code[p] == 0xe8) {
-                int32_t rel = (int32_t)fa_read_u32(code + p + 1);
-                call_target = base + p + 5U + (uintptr_t)(intptr_t)rel;
-            } else if (il == 3 && code[p] == 0xff && code[p + 1] == 0x50 && code[p + 2] == 0x30) {
-                is_vcall_30 = 1;
-            }
-            p += (size_t)il;
-        }
+        uintptr_t call_target;
+        unsigned lines, entity_off;
+        size_t body = off + 15U;
+        if (!eol_check_loop(code + body, exit_off - body, base + body, 0,
+                            &call_target, &lines, &entity_off)) continue;
 
         int idx = -1;
         if (syms->inserter_upd && call_target == syms->inserter_upd) {
             idx = EOL_IDX_INSERTER;
-        } else if (is_vcall_30 && !out[EOL_IDX_ASSEMBLER].valid && out[EOL_IDX_INSERTER].valid) {
+        } else if (!call_target) {
             idx = EOL_IDX_ASSEMBLER;
         } else if (syms->crafting_upd && call_target == syms->crafting_upd) {
-            if (out[EOL_IDX_ASSEMBLER].valid && !out[EOL_IDX_FURNACE].valid) {
-                crafting_seen++;
-                if (crafting_seen == 2) idx = EOL_IDX_FURNACE;
-            }
+            idx = EOL_IDX_FURNACE;
         } else if (syms->projectile_upd && call_target == syms->projectile_upd) {
             idx = EOL_IDX_PROJECTILE;
         } else if (syms->acoll_upd && call_target == syms->acoll_upd) {
@@ -96,7 +139,9 @@ static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t
         } else if (syms->radar_upd && call_target == syms->radar_upd) {
             idx = EOL_IDX_RADAR;
         }
-        if (idx >= 0 && !out[idx].valid) {
+        if (idx >= 0 && lines == expected_lines[idx] &&
+            entity_off == (idx == EOL_IDX_PROJECTILE ? 0x80U : 0xb0U)) {
+            if (out[idx].valid) return -1;
             out[idx].entry_addr = base + off;
             out[idx].exit_addr  = exit_addr;
             out[idx].valid      = 1U;
@@ -109,13 +154,18 @@ static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t
 
 static int fa_eol_find_helper_bridge(const uint8_t *code, size_t len, uintptr_t base,
                                      const uint8_t *pat, size_t pat_len, uint8_t kind,
-                                     FaEolBridge *out) {
+                                     uintptr_t expected, FaEolBridge *out) {
     if (!code || len < pat_len + 8U) return 0;
     for (size_t off = 0; off + pat_len + 4U <= len; off++) {
         if (memcmp(code + off, pat, pat_len) != 0) continue;
         int32_t d32 = (int32_t)fa_read_u32(code + off + pat_len);
         uintptr_t exit_addr = base + off + pat_len + 4U + (uintptr_t)(intptr_t)d32;
         if (exit_addr <= base + off + pat_len + 16U || exit_addr >= base + len) continue;
+        size_t body = off + pat_len + 4U;
+        uintptr_t target;
+        unsigned lines, entity_off;
+        if (!eol_check_loop(code + body, exit_addr - (base + body), base + body,
+                            kind, &target, &lines, &entity_off) || target != expected) continue;
         out->entry_addr = base + off;
         out->exit_addr  = exit_addr;
         out->valid      = 1U;
@@ -131,6 +181,7 @@ static int fa_eol_find_bridges(const FaEolInfo *info, const FaEolSyms *syms,
     if (!info || !info->addr || !syms) return 0;
     int n = fa_eol_find_bridges_in_eol((const uint8_t *)info->addr, info->func_len,
                                        info->addr, syms, out);
+    if (n < 0) return 0;
     // Lab helper: 48 8b 06 45 33 ff 49 89 06 41 8b ef 48 3b c6 0f 84 <rel32>
     static const uint8_t lab_pat[17] = {
         0x48, 0x8b, 0x06, 0x45, 0x33, 0xff, 0x49, 0x89, 0x06,
@@ -139,7 +190,7 @@ static int fa_eol_find_bridges(const FaEolInfo *info, const FaEolSyms *syms,
     if (info->lab_helper_addr && info->lab_helper_len >= 64U) {
         n += fa_eol_find_helper_bridge((const uint8_t *)info->lab_helper_addr, info->lab_helper_len,
                                        info->lab_helper_addr, lab_pat, sizeof(lab_pat), 1U,
-                                       &out[EOL_IDX_LAB]);
+                                       syms->lab_perf, &out[EOL_IDX_LAB]);
     }
     // Asteroid helper: 48 8b 06 45 33 f6 49 89 04 24 45 8b ee 0f 57 f6 48 3b c6 0f 84 <rel32>
     static const uint8_t ast_pat[21] = {
@@ -149,7 +200,7 @@ static int fa_eol_find_bridges(const FaEolInfo *info, const FaEolSyms *syms,
     if (info->ast_helper_addr && info->ast_helper_len >= 64U) {
         n += fa_eol_find_helper_bridge((const uint8_t *)info->ast_helper_addr, info->ast_helper_len,
                                        info->ast_helper_addr, ast_pat, sizeof(ast_pat), 2U,
-                                       &out[EOL_IDX_ASTEROID]);
+                                       syms->ast_check_fn, &out[EOL_IDX_ASTEROID]);
     }
     return n;
 }
