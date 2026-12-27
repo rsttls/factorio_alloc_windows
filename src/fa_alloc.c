@@ -59,7 +59,8 @@ static void ensure_init(void) {
             }
         }
 
-        int target_proc  = is_target_process();
+        int preset_default;
+        int target_proc  = is_target_process(&preset_default);
         cfg_pool_gb      = env_flag("FA_POOL_GB",      0);
         cfg_lazy         = env_flag("FA_LAZY",         1);
         cfg_unwrap       = env_flag("FA_UNWRAP",       1);
@@ -82,7 +83,7 @@ static void ensure_init(void) {
         cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
         cfg_sym          = env_flag("FA_SYM",          1);
         cfg_trim         = env_flag("FA_TRIM",         1);
-        cfg_all_opt      = target_proc ? (env_flag("FA_ALL_OPT", 0) > 0 ? 1 : 0) : 0;
+        cfg_all_opt      = target_proc && env_flag("FA_ALL_OPT", preset_default) > 0;
         cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? 2 : 0) : 0;
         cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
         cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);

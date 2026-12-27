@@ -2,11 +2,11 @@
 // Radar::scanSector Sector Search Geometry Reuse (FA_RADAR_SCAN)
 // Windows x64 port:
 //   Modes:
-//     0 = off (default)
+//     0 = off
 //     1 = ordered axes (ring-order walk over stack-built col slices + BMI2 axes)
 //     2 = shadow diagnostic + live bitwise verifier (FA_STATS=2)
 //     3 = ordered axes + prefetchnta lookahead (PF_DIST = 12)
-//     4 = columns-first (recommended: contiguous SubChart** scan, radar_rank tie-break)
+//     4 = columns-first (default: contiguous SubChart** scan, radar_rank tie-break)
 //     5 = columns-first + prefetchnta lookahead (PF_DIST = 8)
 // ============================================================================
 

@@ -78,8 +78,7 @@ static void func_arena_insert(uint64_t fkey, uint16_t aid) {
     }
 }
 
-static int is_target_process(void) {
-    if (env_flag("FA_FORCE_INIT", 0)) return 1;
+static int has_factorio_name(void) {
     char path[MAX_PATH];
     DWORD len = GetModuleFileNameA(NULL, path, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) return 0;
@@ -88,4 +87,12 @@ static int is_target_process(void) {
         if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
     }
     return starts_with_ci(base, "factorio");
+}
+
+static int is_target_process(int *preset_default) {
+    // Forcing the allocator into a test or another program should not opt
+    // that program into Factorio-specific code patches.
+    int factorio = has_factorio_name();
+    if (preset_default) *preset_default = factorio;
+    return factorio || env_flag("FA_FORCE_INIT", 0);
 }

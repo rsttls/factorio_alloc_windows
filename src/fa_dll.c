@@ -111,7 +111,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
                     tls_is_main = 1;
                 }
             }
-            if (is_target_process()) {
+            if (is_target_process(NULL)) {
                 ensure_init();
                 // Hook main executable & already-loaded CRT IATs before mainCRTStartup runs
                 install_process_hooks();

@@ -44,16 +44,22 @@ scenario() {
 
 scenario native
 cp "$proxy" bin/x64/version.dll
-scenario preset FA_ALL_OPT=1
-grep -Fq 'all=1 en=1(on=1) ensp=1(on=1,th=25) enw=1(on=1,min=4096) eol=2(n=8) radar=1(on=1) rscan=4(on=1)' preset/run.log
+# An ordinary launch must install the full preset without any feature flags.
+scenario default
+grep -Fq 'cb=2(b=64,16/10/4,on=1)' default/run.log
+grep -Fq 'all=1 en=1(on=1) ensp=1(on=1,th=25) enw=1(on=1,min=4096) eol=2(n=8) radar=1(on=1) rscan=4(on=1)' default/run.log
+scenario allocator FA_ALL_OPT=0
+grep -Fq 'cb=0(b=64,16/10/4,on=0)' allocator/run.log
+grep -Fq 'all=0 en=0(on=0) ensp=0(on=0,th=25) enw=0(on=0,min=4096) eol=0(n=0) radar=0(on=0) rscan=0(on=0)' allocator/run.log
 # This small map needs a lower threshold to exercise parallel work.
-scenario workers FA_ALL_OPT=1 FA_EN_WINDOW_MIN=256
+scenario workers FA_EN_WINDOW_MIN=256 FA_RADAR_SCAN=0
+grep -Fq 'radar=1(on=1) rscan=0(on=0)' workers/run.log
 grep -Eq 'sp: rep=[1-9]' workers/run.log
 grep -Eq 'enw: disp=[1-9].*desync=0' workers/run.log
 scenario verify FA_ALL_OPT=1 FA_EN_WINDOW_MIN=256 FA_EN_WINDOW=3 FA_EN_SPARSE=2 FA_EOL_OPT=3
 grep -Eq 'sp: rep=0.*checked=[1-9][0-9]* mismatch=0' verify/run.log
 grep -Eq 'enw: disp=[1-9].*desync=0 checked=[1-9][0-9]* mismatch=0' verify/run.log
-scenario window FA_EN_WINDOW=5 FA_EN_WINDOW_MIN=256
+scenario window FA_ALL_OPT=0 FA_EN_WINDOW=5 FA_EN_WINDOW_MIN=256
 grep -Fq 'en=0(on=1) ensp=0(on=0,th=25) enw=5(on=1,min=256)' window/run.log
 grep -Eq 'enw: disp=[1-9].*desync=0' window/run.log
 echo "PASS Windows Factorio scenario, 220 state samples and sector events match in each run"
