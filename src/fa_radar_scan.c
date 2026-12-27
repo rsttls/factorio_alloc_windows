@@ -560,14 +560,14 @@ static int fa_rscan_install_mode(const FaRadarScanInfo *info, int mode) {
         size_t sp = 0;
         uint8_t sv_in[4] = { 0x48, 0x83, 0xec, 0x30 };
         rs_emit(sel_stub, &sp, sv_in, 4);
-        rs_emit(sel_stub, &sp, "\x48\x89\x4c\x24\x20", 5);
-        rs_emit(sel_stub, &sp, "\x48\x89\x54\x24\x28", 5);
+        rs_emit(sel_stub, &sp, "\x4c\x89\x4c\x24\x20", 5); // save r9
+        rs_emit(sel_stub, &sp, "\x4c\x89\x54\x24\x28", 5); // save r10
         rs_emit(sel_stub, &sp, "\x31\xc9", 2); // xor ecx, ecx (kind=0)
         uint32_t d_s = 0x30U + info->sel_slot;
         rs_emit(sel_stub, &sp, "\x48\x8b\x94\x24", 4); rs_emit(sel_stub, &sp, &d_s, 4);
         rs_emit_call_abs(sel_stub, &sp, (uintptr_t)fa_rscan_shadow_verify);
-        rs_emit(sel_stub, &sp, "\x48\x8b\x4c\x24\x20", 5);
-        rs_emit(sel_stub, &sp, "\x48\x8b\x54\x24\x28", 5);
+        rs_emit(sel_stub, &sp, "\x4c\x8b\x4c\x24\x20", 5); // restore r9
+        rs_emit(sel_stub, &sp, "\x4c\x8b\x54\x24\x28", 5); // restore r10
         rs_emit(sel_stub, &sp, "\x48\x83\xc4\x30", 4);
         rs_emit(sel_stub, &sp, info->sel_orig, info->sel_len);
         rs_emit_jmp_abs(sel_stub, &sp, info->sel_resume);
@@ -575,14 +575,14 @@ static int fa_rscan_install_mode(const FaRadarScanInfo *info, int mode) {
 
         size_t mp = 0;
         rs_emit(miss_stub, &mp, sv_in, 4);
-        rs_emit(miss_stub, &mp, "\x48\x89\x4c\x24\x20", 5);
-        rs_emit(miss_stub, &mp, "\x48\x89\x54\x24\x28", 5);
+        rs_emit(miss_stub, &mp, "\x4c\x89\x4c\x24\x20", 5); // save r9
+        rs_emit(miss_stub, &mp, "\x4c\x89\x54\x24\x28", 5); // save r10
         rs_emit(miss_stub, &mp, "\xb9\x01\x00\x00\x00", 5); // mov ecx, 1 (kind=1)
         uint32_t d_m = 0x30U + info->miss_slot;
         rs_emit(miss_stub, &mp, "\x48\x8b\x94\x24", 4); rs_emit(miss_stub, &mp, &d_m, 4);
         rs_emit_call_abs(miss_stub, &mp, (uintptr_t)fa_rscan_shadow_verify);
-        rs_emit(miss_stub, &mp, "\x48\x8b\x4c\x24\x20", 5);
-        rs_emit(miss_stub, &mp, "\x48\x8b\x54\x24\x28", 5);
+        rs_emit(miss_stub, &mp, "\x4c\x8b\x4c\x24\x20", 5); // restore r9
+        rs_emit(miss_stub, &mp, "\x4c\x8b\x54\x24\x28", 5); // restore r10
         rs_emit(miss_stub, &mp, "\x48\x83\xc4\x30", 4);
         // Replay missing_exit with relocated call to req_chunk_addr
         rs_emit(miss_stub, &mp, info->miss_orig, 11);

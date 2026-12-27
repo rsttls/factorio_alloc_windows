@@ -55,6 +55,7 @@ static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t
         0x48, 0x8b, 0x03, 0x41, 0x8b, 0xff, 0x49, 0x89, 0x04, 0x24, 0x48, 0x3b, 0xc3, 0x74
     };
     int found = 0;
+    int crafting_seen = 0;
     for (size_t off = 0; off + 32U <= len; off++) {
         if (memcmp(code + off, inl_pat, 14) != 0) continue;
         int8_t d8 = (int8_t)code[off + 14U];
@@ -84,7 +85,10 @@ static int fa_eol_find_bridges_in_eol(const uint8_t *code, size_t len, uintptr_t
         } else if (is_vcall_30 && !out[EOL_IDX_ASSEMBLER].valid && out[EOL_IDX_INSERTER].valid) {
             idx = EOL_IDX_ASSEMBLER;
         } else if (syms->crafting_upd && call_target == syms->crafting_upd) {
-            if (!out[EOL_IDX_FURNACE].valid && out[EOL_IDX_ASSEMBLER].valid) idx = EOL_IDX_FURNACE;
+            if (out[EOL_IDX_ASSEMBLER].valid && !out[EOL_IDX_FURNACE].valid) {
+                crafting_seen++;
+                if (crafting_seen == 2) idx = EOL_IDX_FURNACE;
+            }
         } else if (syms->projectile_upd && call_target == syms->projectile_upd) {
             idx = EOL_IDX_PROJECTILE;
         } else if (syms->acoll_upd && call_target == syms->acoll_upd) {

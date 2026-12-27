@@ -46,7 +46,8 @@ static uint32_t exe_full_function_size(uintptr_t fn) {
     const RUNTIME_FUNCTION *cur = rf + 1;
     const RUNTIME_FUNCTION *lim = exe_funcs + exe_func_count;
     while (cur < lim && cur->BeginAddress == end_rva) {
-        if (exe_function_at(exe_base + cur->BeginAddress) != rf) break;
+        const RUNTIME_FUNCTION *root = exe_function_at(exe_base + cur->BeginAddress);
+        if (!root || root->BeginAddress != rf->BeginAddress) break;
         end_rva = cur->EndAddress;
         cur++;
     }

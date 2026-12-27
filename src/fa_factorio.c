@@ -1551,6 +1551,8 @@ static void *fa_build_trampoline(uintptr_t addr, size_t func_len) {
 // ============================================================================
 // ElectricNetworkManager / ElectricSourceGroup Discovery (FA_EN_OPT / SPARSE / WINDOW)
 // ============================================================================
+static int fa_decode_win_upd(const uint8_t *code, size_t len, FaEnInfo *out);
+
 static int fa_decode_win_enm_update(const uint8_t *code, size_t len, uintptr_t base, FaEnInfo *out) {
     if (!code || len < 0x380U || !out) return 0;
     int have_busy = 0, have_nets = 0, have_subs = 0, have_delta = 0;
@@ -1628,16 +1630,21 @@ static int fa_decode_win_enm_update(const uint8_t *code, size_t len, uintptr_t b
                 have_parent = 1;
             }
         }
-        // First call after parent cmp: getProductionAndDemand; second: useProductionAndDemand
+        // First call after parent cmp: getProductionAndDemand; second loop call after next parent cmp: useProductionAndDemand
         if (have_parent && ins.op_class == 1 && ins.op == 0xe8 && ins.has_imm) {
             uintptr_t tgt = (uintptr_t)((intptr_t)(base + next) + (intptr_t)ins.imm);
             if (!have_gpd && pc_in_exe_text(tgt)) {
                 gpd_addr = tgt;
                 have_gpd = 1;
             } else if (have_gpd && !have_upd && tgt != gpd_addr && pc_in_exe_text(tgt)) {
-                upd_addr = tgt;
-                have_upd = 1;
-                break;
+                uint32_t tlen = exe_full_function_size(tgt);
+                FaEnInfo probe;
+                memset(&probe, 0, sizeof(probe));
+                if (tlen >= 0x60U && fa_decode_win_upd((const uint8_t *)tgt, tlen, &probe)) {
+                    upd_addr = tgt;
+                    have_upd = 1;
+                    break;
+                }
             }
         }
         pos = next;
@@ -1826,7 +1833,7 @@ static int fa_decode_win_gpd(const uint8_t *code, size_t len, uintptr_t base, Fa
         uintptr_t tgt = exe_base + rva;
         if (tgt < base || tgt >= base + len) return 0;
         const uint8_t *tp = (const uint8_t *)tgt;
-        // prio 0,1: mov rcx, rdi (48 8b cf); call getDemand (e8 rel32)
+        // mov rcx, rdi (48 8b cf); call getDemand/getProduction (e8 rel32)
         if (tp[0] == 0x48 && tp[1] == 0x8b && tp[2] == 0xcf && tp[3] == 0xe8) {
             int32_t rel = (int32_t)fa_read_u32(tp + 4);
             uintptr_t ct = (uintptr_t)((intptr_t)(tgt + 8U) + (intptr_t)rel);
@@ -1839,12 +1846,18 @@ static int fa_decode_win_gpd(const uint8_t *code, size_t len, uintptr_t base, Fa
                 nc_mask |= (1U << p);
             }
         } else {
-            // Check if no indirect/direct call before jmp epilogue (prio 5,6,7)
+            // Bound this switch case by the next jump-table target in memory
+            uintptr_t case_end = base + len;
+            for (uint32_t p2 = 0; p2 <= pmax; p2++) {
+                uint32_t rva2 = fa_read_u32((const uint8_t *)jt_addr + (size_t)p2 * 4U);
+                uintptr_t t2 = exe_base + rva2;
+                if (t2 > tgt && t2 < case_end) case_end = t2;
+            }
             int has_call = 0;
             size_t q = 0;
-            while (q < 64U && tgt + q < base + len) {
+            while (tgt + q < case_end) {
                 X86Insn in2;
-                if (!x86_decode_insn(tp + q, (base + len) - (tgt + q), &in2) || in2.len == 0) break;
+                if (!x86_decode_insn(tp + q, case_end - (tgt + q), &in2) || in2.len == 0) break;
                 if ((in2.op_class == 1 && in2.op == 0xe8) ||
                     (in2.op_class == 1 && in2.op == 0xff && in2.reg == 2)) {
                     has_call = 1;
@@ -1873,6 +1886,7 @@ static int fa_decode_win_upd(const uint8_t *code, size_t len, FaEnInfo *out) {
     while (pos < len && pos < 0x60U) {
         X86Insn ins;
         if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        // mov r9d, [rcx + rax*4 + jt_rva]
         if (ins.op_class == 1 && ins.op == 0x8b && ins.has_sib && ins.sib_scale == 4 &&
             ins.has_disp && ins.disp > 0) {
             jt_addr = exe_base + (uint32_t)ins.disp;
@@ -2091,12 +2105,9 @@ static int fa_decode_morton_index(uintptr_t addr, uint32_t len, FaRadarInfo *out
         pos = next;
     }
     if (!table_addr || table_loads < 8) return 0;
+    // Check table bounds only (table lives in BSS and is populated by CRT init after DllMain)
     if (table_addr - exe_base >= exe_image_size ||
         exe_image_size - (table_addr - exe_base) < 256U * 8U) {
-        return 0;
-    }
-    const uint64_t *tbl = (const uint64_t *)table_addr;
-    if (tbl[0] != 0ULL || tbl[1] != 1ULL || tbl[2] != 4ULL || tbl[3] != 5ULL || tbl[255] != 0x5555ULL) {
         return 0;
     }
     out->addr       = addr;
@@ -2210,6 +2221,11 @@ static int discover_radar_scan(FaRadarScanInfo *out) {
         if (!sel_slot && ins.op_class == 1 && ins.op == 0x89 && !(ins.rex & 8U) &&
             ins.mem_base == 4 && ins.reg == 14 && ins.has_disp && ins.disp >= 0x80 && ins.disp < 0x200) {
             sel_slot = (uint32_t)ins.disp;
+        }
+        // mov [rsp + radar_slot], rcx at prologue (0xc0)
+        if (!have_hook && !radar_slot && ins.op_class == 1 && ins.op == 0x89 && (ins.rex & 8U) &&
+            ins.mem_base == 4 && ins.reg == 1 && ins.has_disp && ins.disp >= 0x80 && ins.disp < 0x200) {
+            radar_slot = (uint32_t)ins.disp;
         }
         // Inside hook block: mov rax, [rsp + radar_slot]; mov rax, [rax + ent_surf_off]; mov rcx, [rax + surf_mgs_off]; mov eax, [rcx + mgs_w_off]
         if (have_hook && !radar_slot && scan + pos == hook_addr &&

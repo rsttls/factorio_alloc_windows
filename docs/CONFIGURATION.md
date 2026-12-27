@@ -45,12 +45,22 @@ All optimal settings are enabled by default. Override them at runtime for tuning
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
+| `FA_ALL_OPT` | `0` | Convenience flag enabling all recommended Factorio 2.1.28 optimizations (`FA_CB_OPT=2`, `FA_EN_OPT=1`, `FA_EOL_OPT=2`, `FA_EN_SPARSE=1`, `FA_RADAR_OPT=1`, `FA_EN_WINDOW=1`, `FA_RADAR_SCAN=4`). Individual env vars override these defaults. |
 | `FA_CB_OPT` | `0` | Control behavior worker mode (`0`–`3`, see [technical internals](INTERNALS.md#control-behavior-prefetching-fa_cb_opt)). |
 | `FA_CB_PREFETCHW` | `1` | Enable the guarded `FA_CB_OPT=2` state write hint when supported. |
 | `FA_CB_BATCH` | `64` | Maximum behaviors claimed at a time (clamped to `8`–`128`). |
 | `FA_CB_D1` | `16` | Stage 0 lookahead distance in behaviors. |
 | `FA_CB_D2` | `10` | Stage 1 lookahead distance in behaviors. |
 | `FA_CB_D3` | `4` | Stage 2 lookahead distance in behaviors. |
+| `FA_EN_OPT` | `0` | Bit-identical AVX2 `ElectricSourceGroup::getDemand` / `useDemand` detours (`0`–`3`; `1` recommended). Requires AVX2. |
+| `FA_EN_SPARSE` | `0` | Sparse full-power energy replay scoped to `ElectricNetworkManager::update` (`0`–`3`; `1` recommended). |
+| `FA_EN_SPARSE_THRESH` | `25` | Maximum changed block percentage (`1`–`100`) for sparse replay. |
+| `FA_EN_WINDOW` | `0` | Network-scoped parallel `getDemand` window via Win32 worker threads + `RtlWaitOnAddress` (`0`–`5`; `1` = 2-way LPT recommended). |
+| `FA_EN_WINDOW_MIN` | `4096` | Minimum total sources per window to dispatch in parallel. |
+| `FA_EOL_OPT` | `0` | Synchronous main-thread AMAC inner-loop prefetch bridges (`1` = 6-list, `2` = 8-list recommended, `3` = 8-list deep). |
+| `FA_EOL_MASK` | `0` | Optional bitmask override (decimal or `0x` hex, bits `0`–`7`) for `FA_EOL_OPT`. |
+| `FA_RADAR_OPT` | `0` | BMI2 `PDEP` replacement for `Util::mortonIndex` (`1` = 47 B in-place stub recommended, `2` = diagnostic, `3` = detour). Requires BMI2. |
+| `FA_RADAR_SCAN` | `0` | `Radar::scanSector` sector search geometry optimization (`1` = ordered, `2` = shadow verifier, `3` = ordered+pf, `4` = columns-first recommended, `5` = columns-first+pf). Requires BMI2. |
 
 The lookaheads are nonnegative and ordered `D1 >= D2 >= D3`. Values outside this order are clamped. Batches of length `D1` or less skip the pipeline.
 

@@ -38,6 +38,12 @@ static inline int fa_en_is_one(double x) {
 
 FA_AVX2_INLINE
 double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
+    if (en_window_par_active) {
+        double wsum = 0.0;
+        if (fa_esg_gd_window_try_cur(g_ptr, zero_skip, &wsum)) {
+            return wsum;
+        }
+    }
     uint8_t *g = (uint8_t *)g_ptr;
     const uint32_t da_off  = fa_en.drain_applied_off;
     const uint32_t dr_off  = fa_en.drain_off;
@@ -1486,7 +1492,8 @@ static void install_en_detours(void) {
     if (!en_orig_getdemand || !en_orig_usedemand) return;
 
     int want_sparse = (cfg_en_sparse > 0 && fa_en.enm_valid && fa_en.enm_vtable_slot != NULL);
-    int want_win    = (cfg_en_window > 0 && want_sparse && fa_en.win_valid);
+    int want_enm    = ((cfg_en_sparse > 0 || cfg_en_window > 0) && fa_en.enm_valid && fa_en.enm_vtable_slot != NULL);
+    int want_win    = (cfg_en_window > 0 && want_enm && fa_en.win_valid);
 
     en_getdemand_fn gd_fn = NULL;
     en_usedemand_fn ud_fn = NULL;
@@ -1503,11 +1510,11 @@ static void install_en_detours(void) {
     }
     if (!gd_fn || !ud_fn) return;
 
-    if (want_sparse) {
+    if (want_enm) {
         en_orig_enm_upd = (en_enm_upd_fn)(*fa_en.enm_vtable_slot);
         patch_iat_entry((void **)fa_en.enm_vtable_slot, (void *)(uintptr_t)fa_enm_update_wrap, NULL);
         if (*fa_en.enm_vtable_slot == (uintptr_t)fa_enm_update_wrap) {
-            en_sparse_active = 1;
+            if (want_sparse) en_sparse_active = 1;
             if (want_win) en_window_par_active = 1;
         }
     }
