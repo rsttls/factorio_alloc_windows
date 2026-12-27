@@ -943,3 +943,1411 @@ static void discover_cbm(FaCbmInfo *out) {
     if (found != 1) memset(out, 0, sizeof(*out));
     else discover_goocb(out);
 }
+
+
+// ============================================================================
+// Full x86-64 Instruction Decoder (shared by EN / EOL / RADAR / RADAR_SCAN)
+// ============================================================================
+typedef struct {
+    uint8_t  len;
+    uint8_t  rex;
+    uint8_t  has_lock;
+    uint8_t  pfx66;
+    uint8_t  pfx_rep;   // 0, 0xf2, or 0xf3
+    uint8_t  pfx_other; // segment or address size
+    uint8_t  op_class;  // 1=1-byte, 2=0x0f, 3=0x0f38, 4=0x0f3a, 5=VEX, 6=EVEX
+    uint8_t  op;
+    uint8_t  has_modrm;
+    uint8_t  mod;
+    uint8_t  reg;       // 0..15
+    uint8_t  rm;        // 0..15
+    uint8_t  has_sib;
+    uint8_t  sib_scale; // 1,2,4,8
+    uint8_t  sib_index; // 0..15
+    uint8_t  sib_base;  // 0..15
+    int8_t   mem_base;  // 0..15 or -1 (RIP-rel / disp32-only / scaled index)
+    uint8_t  is_rip_rel;
+    uint8_t  has_disp;
+    uint8_t  has_imm;
+    uint8_t  is_branch;
+    uint8_t  is_ret;
+    int32_t  disp;
+    int64_t  imm;
+} X86Insn;
+
+static inline int x86_read_i8(const uint8_t *p, size_t max_len, size_t *pos, int8_t *out) {
+    if (*pos + 1U > max_len) return 0;
+    *out = (int8_t)p[*pos];
+    *pos += 1U;
+    return 1;
+}
+
+static inline int x86_read_i16(const uint8_t *p, size_t max_len, size_t *pos, int16_t *out) {
+    if (*pos + 2U > max_len) return 0;
+    uint16_t v;
+    memcpy(&v, p + *pos, 2);
+    *out = (int16_t)v;
+    *pos += 2U;
+    return 1;
+}
+
+static inline int x86_read_i32(const uint8_t *p, size_t max_len, size_t *pos, int32_t *out) {
+    if (*pos + 4U > max_len) return 0;
+    uint32_t v;
+    memcpy(&v, p + *pos, 4);
+    *out = (int32_t)v;
+    *pos += 4U;
+    return 1;
+}
+
+static inline int x86_read_i64(const uint8_t *p, size_t max_len, size_t *pos, int64_t *out) {
+    if (*pos + 8U > max_len) return 0;
+    uint64_t v;
+    memcpy(&v, p + *pos, 8);
+    *out = (int64_t)v;
+    *pos += 8U;
+    return 1;
+}
+
+static int x86_decode_insn(const uint8_t *code, size_t max_len, X86Insn *out) {
+    memset(out, 0, sizeof(*out));
+    out->mem_base = -1;
+    if (!code || max_len == 0) return 0;
+
+    size_t pos = 0;
+    int pfx67 = 0;
+    // Legacy prefixes
+    while (pos < max_len && pos < 15U) {
+        uint8_t b = code[pos];
+        if (b == 0xf0) { out->has_lock = 1; pos++; }
+        else if (b == 0xf2 || b == 0xf3) { out->pfx_rep = b; pos++; }
+        else if (b == 0x66) { out->pfx66 = 1; pos++; }
+        else if (b == 0x67) { pfx67 = 1; out->pfx_other = 1; pos++; }
+        else if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65) { out->pfx_other = 1; pos++; }
+        else break;
+    }
+    if (pos >= max_len) return 0;
+
+    uint8_t b = code[pos];
+    uint8_t vex_map = 0;
+    // VEX prefixes (2-byte 0xc5, 3-byte 0xc4)
+    if (b == 0xc4 || b == 0xc5) {
+        out->op_class = 5;
+        if (b == 0xc5) {
+            if (pos + 3U > max_len) return 0;
+            uint8_t vex1 = code[pos + 1U];
+            vex_map = 1U;
+            out->rex = (uint8_t)((~vex1 >> 5) & 4U);
+            pos += 2U;
+            out->op = code[pos++];
+        } else {
+            if (pos + 4U > max_len) return 0;
+            uint8_t vex1 = code[pos + 1U];
+            uint8_t vex2 = code[pos + 2U];
+            vex_map = (uint8_t)(vex1 & 0x1fU);
+            if (vex_map < 1U || vex_map > 3U) return 0;
+            out->rex = (uint8_t)(((~vex1 >> 5) & 7U) | ((vex2 & 0x80U) ? 8U : 0U));
+            pos += 3U;
+            out->op = code[pos++];
+        }
+        if (vex_map == 1U && out->op == 0x77U) {
+            // vzeroupper / vzeroall have no ModRM
+            out->len = (uint8_t)pos;
+            return (pos <= 15U);
+        }
+        out->has_modrm = 1;
+        goto decode_modrm;
+    }
+    // EVEX prefix (0x62)
+    if (b == 0x62) {
+        if (pos + 5U > max_len) return 0;
+        uint8_t p0 = code[pos + 1U];
+        uint8_t p1 = code[pos + 2U];
+        if ((p0 & 0x0cU) != 0U || (p1 & 0x04U) == 0U) return 0;
+        vex_map = (uint8_t)(p0 & 0x03U);
+        if (vex_map < 1U || vex_map > 3U) return 0;
+        out->op_class = 6;
+        out->rex = (uint8_t)(((~p0 >> 5) & 7U) | ((p1 & 0x80U) ? 8U : 0U));
+        pos += 4U;
+        out->op = code[pos++];
+        out->has_modrm = 1;
+        goto decode_modrm;
+    }
+
+    // REX prefix
+    if (b >= 0x40 && b <= 0x4f) {
+        out->rex = (uint8_t)(b & 0x0fU);
+        pos++;
+        if (pos >= max_len) return 0;
+        b = code[pos];
+    }
+
+    // Opcode
+    if (b == 0x0f) {
+        pos++;
+        if (pos >= max_len) return 0;
+        uint8_t op2 = code[pos++];
+        if (op2 == 0x38 || op2 == 0x3a) {
+            if (pos >= max_len) return 0;
+            out->op_class = (op2 == 0x3a) ? 4 : 3;
+            out->op = code[pos++];
+            out->has_modrm = 1;
+            goto decode_modrm;
+        }
+        out->op_class = 2;
+        out->op = op2;
+        // 0f 80..8f: Jcc rel32
+        if (op2 >= 0x80 && op2 <= 0x8f) {
+            if (out->pfx66) return 0; // rel16 on AMD, rel32 on Intel
+            int32_t rel = 0;
+            if (!x86_read_i32(code, max_len, &pos, &rel)) return 0;
+            out->is_branch = 1;
+            out->has_imm = 1;
+            out->imm = rel;
+            out->len = (uint8_t)pos;
+            return (pos <= 15U);
+        }
+        // 0f 05 (syscall), 0f 0b (ud2), 0f 31 (rdtsc), 0f a2 (cpuid), 0f 77 (emms), 0f 08/09, 0f c8..cf (bswap)
+        if (op2 == 0x05 || op2 == 0x0b || op2 == 0x31 || op2 == 0x77 || op2 == 0xa2 ||
+            op2 == 0x08 || op2 == 0x09 || op2 == 0xae || (op2 >= 0xc8 && op2 <= 0xcf) ||
+            op2 == 0xa0 || op2 == 0xa1 || op2 == 0xa8 || op2 == 0xa9 || op2 == 0x34 || op2 == 0x35) {
+            if (op2 == 0xae) { out->has_modrm = 1; goto decode_modrm; }
+            out->len = (uint8_t)pos;
+            return (pos <= 15U);
+        }
+        // Reject privileged opcodes without ModRM, 3DNow, and SSE4a with two immediates
+        if (op2 == 0x06 || op2 == 0x07 || op2 == 0x0e || op2 == 0x0f || op2 == 0x30 || op2 == 0x32 ||
+            op2 == 0x33 || op2 == 0x37 || op2 == 0xaa || (op2 == 0x78 && (out->pfx66 || out->pfx_rep))) {
+            return 0;
+        }
+        // 0f 1e fa (endbr64) / 0f 1f (multi-byte nop) / 0f 18 (prefetch) / most 0f xx have modrm
+        out->has_modrm = 1;
+        goto decode_modrm;
+    }
+
+    // 1-byte opcode
+    out->op_class = 1;
+    out->op = b;
+    pos++;
+
+    // Classify 1-byte opcodes
+    if (b == 0xc3 || b == 0xcb) {
+        out->is_ret = 1;
+        out->is_branch = 1;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    if (b == 0xc2 || b == 0xca) {
+        int16_t imm = 0;
+        if (!x86_read_i16(code, max_len, &pos, &imm)) return 0;
+        out->is_ret = 1;
+        out->is_branch = 1;
+        out->has_imm = 1;
+        out->imm = imm;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    if (b == 0xc8) {
+        // enter imm16, imm8
+        int16_t imm16 = 0;
+        int8_t  imm8  = 0;
+        if (!x86_read_i16(code, max_len, &pos, &imm16)) return 0;
+        if (!x86_read_i8(code, max_len, &pos, &imm8)) return 0;
+        out->has_imm = 1;
+        out->imm = (uint16_t)imm16;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    if (b == 0x90 || (b >= 0x91 && b <= 0x97) || b == 0x9b || b == 0xcc || b == 0xc9 ||
+        b == 0x98 || b == 0x99 || b == 0x9c || b == 0x9d || b == 0x9e || b == 0x9f ||
+        b == 0xf1 || b == 0xf4 || b == 0xf5 || b == 0xf8 || b == 0xf9 || b == 0xfa ||
+        b == 0xfb || b == 0xfc || b == 0xfd || (b >= 0x50 && b <= 0x5f) ||
+        (b >= 0x6c && b <= 0x6f) || (b >= 0xec && b <= 0xef) ||
+        b == 0xa4 || b == 0xa5 || b == 0xa6 || b == 0xa7 ||
+        b == 0xaa || b == 0xab || b == 0xac || b == 0xad || b == 0xae || b == 0xaf || b == 0xd7) {
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // Jcc rel8, loop*, jrcxz, jmp rel8
+    if ((b >= 0x70 && b <= 0x7f) || (b >= 0xe0 && b <= 0xe3) || b == 0xeb) {
+        int8_t rel = 0;
+        if (!x86_read_i8(code, max_len, &pos, &rel)) return 0;
+        out->is_branch = 1;
+        out->has_imm = 1;
+        out->imm = rel;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // call rel32 / jmp rel32
+    if (b == 0xe8 || b == 0xe9) {
+        if (out->pfx66 && !(out->rex & 8U)) return 0;
+        int32_t rel = 0;
+        if (!x86_read_i32(code, max_len, &pos, &rel)) return 0;
+        out->is_branch = 1;
+        out->has_imm = 1;
+        out->imm = rel;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // mov r8, imm8
+    if (b >= 0xb0 && b <= 0xb7) {
+        int8_t imm = 0;
+        if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+        out->has_imm = 1;
+        out->imm = (uint8_t)imm;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // mov r16/32/64, imm16/32/64
+    if (b >= 0xb8 && b <= 0xbf) {
+        if (out->rex & 8U) {
+            int64_t imm = 0;
+            if (!x86_read_i64(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = imm;
+        } else if (out->pfx66) {
+            int16_t imm = 0;
+            if (!x86_read_i16(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = (uint16_t)imm;
+        } else {
+            int32_t imm = 0;
+            if (!x86_read_i32(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = (uint32_t)imm;
+        }
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // ALU AL, imm8 / in/out imm8
+    if (b == 0x04 || b == 0x0c || b == 0x14 || b == 0x1c || b == 0x24 || b == 0x2c ||
+        b == 0x34 || b == 0x3c || b == 0xa8 || b == 0xcd || b == 0x6a ||
+        (b >= 0xe4 && b <= 0xe7)) {
+        int8_t imm = 0;
+        if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+        out->has_imm = 1;
+        out->imm = imm;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // ALU rAX, imm16/32
+    if (b == 0x05 || b == 0x0d || b == 0x15 || b == 0x1d || b == 0x25 || b == 0x2d ||
+        b == 0x35 || b == 0x3d || b == 0xa9 || b == 0x68) {
+        if (out->pfx66 && !(out->rex & 8U)) {
+            int16_t imm = 0;
+            if (!x86_read_i16(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = imm;
+        } else {
+            int32_t imm = 0;
+            if (!x86_read_i32(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = imm;
+        }
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // moffs mov (a0..a3)
+    if (b >= 0xa0 && b <= 0xa3) {
+        size_t msz = pfx67 ? 4U : 8U;
+        if (pos + msz > max_len) return 0;
+        pos += msz;
+        out->len = (uint8_t)pos;
+        return (pos <= 15U);
+    }
+    // Reject unknown/rare legacy 1-byte opcodes cleanly
+    if (b == 0x06 || b == 0x07 || b == 0x0e || b == 0x16 || b == 0x17 || b == 0x1e || b == 0x1f ||
+        b == 0x27 || b == 0x2f || b == 0x37 || b == 0x3f || b == 0x60 || b == 0x61 || b == 0x9a ||
+        b == 0xea || b == 0xce || b == 0xcf || (b >= 0xd4 && b <= 0xd6)) {
+        return 0;
+    }
+    // A REX only counts right before the opcode, reject one before another prefix
+    if ((b & 0xf0) == 0x40 || (b & 0xe7) == 0x26 || (b >= 0x64 && b <= 0x67) || b == 0x62 ||
+        b == 0xc4 || b == 0xc5 || b == 0xf0 || b == 0xf2 || b == 0xf3) {
+        return 0;
+    }
+
+    // All remaining 1-byte opcodes use ModRM
+    out->has_modrm = 1;
+
+decode_modrm:
+    if (pos >= max_len) return 0;
+    uint8_t modrm = code[pos++];
+    uint8_t mod = (uint8_t)(modrm >> 6);
+    uint8_t reg_raw = (uint8_t)((modrm >> 3) & 7U);
+    uint8_t rm_raw  = (uint8_t)(modrm & 7U);
+    if (out->op_class == 1 && b == 0x8f && reg_raw != 0U) return 0; // XOP prefix
+    out->mod = mod;
+    out->reg = (uint8_t)(reg_raw | ((out->rex & 4U) ? 8U : 0U));
+    out->rm  = (uint8_t)(rm_raw  | ((out->rex & 1U) ? 8U : 0U));
+
+    if (mod != 3U) {
+        if (rm_raw == 4U) {
+            if (pos >= max_len) return 0;
+            uint8_t sib = code[pos++];
+            uint8_t idx_raw  = (uint8_t)((sib >> 3) & 7U);
+            uint8_t base_raw = (uint8_t)(sib & 7U);
+            out->has_sib   = 1;
+            out->sib_scale = (uint8_t)(1U << (sib >> 6));
+            out->sib_index = (uint8_t)(idx_raw  | ((out->rex & 2U) ? 8U : 0U));
+            out->sib_base  = (uint8_t)(base_raw | ((out->rex & 1U) ? 8U : 0U));
+            if (mod == 0U && base_raw == 5U) {
+                int32_t d = 0;
+                if (!x86_read_i32(code, max_len, &pos, &d)) return 0;
+                out->has_disp = 1;
+                out->disp = d;
+                out->mem_base = -1;
+            } else {
+                // Note: %r12 (base_raw==4, rex.B==1) ALWAYS uses SIB byte 0x24 with idx_raw==4, rex.X==0
+                out->mem_base = (out->sib_index == 4U) ? (int8_t)out->sib_base : -1;
+            }
+        } else if (mod == 0U && rm_raw == 5U) {
+            int32_t d = 0;
+            if (!x86_read_i32(code, max_len, &pos, &d)) return 0;
+            out->has_disp = 1;
+            out->disp = d;
+            out->is_rip_rel = 1;
+            out->mem_base = -1;
+        } else {
+            out->mem_base = (int8_t)out->rm;
+        }
+
+        if (mod == 1U) {
+            int8_t d = 0;
+            if (!x86_read_i8(code, max_len, &pos, &d)) return 0;
+            out->has_disp = 1;
+            out->disp = d;
+        } else if (mod == 2U) {
+            int32_t d = 0;
+            if (!x86_read_i32(code, max_len, &pos, &d)) return 0;
+            out->has_disp = 1;
+            out->disp = d;
+        }
+    }
+
+    // Immediate operands for ModRM instructions
+    if (out->op_class == 1) {
+        if (b == 0x80 || b == 0x82 || b == 0x83 || b == 0xc0 || b == 0xc1 || b == 0xc6 || b == 0x6b) {
+            int8_t imm = 0;
+            if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = imm;
+        } else if (b == 0x81 || b == 0xc7 || b == 0x69) {
+            if (out->pfx66 && !(out->rex & 8U)) {
+                int16_t imm = 0;
+                if (!x86_read_i16(code, max_len, &pos, &imm)) return 0;
+                out->has_imm = 1;
+                out->imm = imm;
+            } else {
+                int32_t imm = 0;
+                if (!x86_read_i32(code, max_len, &pos, &imm)) return 0;
+                out->has_imm = 1;
+                out->imm = imm;
+            }
+        } else if (b == 0xf6 && (reg_raw == 0U || reg_raw == 1U)) {
+            int8_t imm = 0;
+            if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = (uint8_t)imm;
+        } else if (b == 0xf7 && (reg_raw == 0U || reg_raw == 1U)) {
+            if (out->pfx66 && !(out->rex & 8U)) {
+                int16_t imm = 0;
+                if (!x86_read_i16(code, max_len, &pos, &imm)) return 0;
+                out->has_imm = 1;
+                out->imm = imm;
+            } else {
+                int32_t imm = 0;
+                if (!x86_read_i32(code, max_len, &pos, &imm)) return 0;
+                out->has_imm = 1;
+                out->imm = imm;
+            }
+        } else if (b == 0xff && (reg_raw == 2U || reg_raw == 4U)) {
+            out->is_branch = 1;
+        }
+    } else if (out->op_class == 2) {
+        uint8_t op2 = out->op;
+        if (op2 == 0x70 || op2 == 0x71 || op2 == 0x72 || op2 == 0x73 ||
+            op2 == 0xa4 || op2 == 0xac || op2 == 0xba || op2 == 0xc2 ||
+            op2 == 0xc4 || op2 == 0xc5 || op2 == 0xc6) {
+            int8_t imm = 0;
+            if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = imm;
+        }
+    } else if (out->op_class == 4) {
+        // 0f 3a instructions always carry imm8
+        int8_t imm = 0;
+        if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+        out->has_imm = 1;
+        out->imm = imm;
+    } else if (out->op_class == 5 || out->op_class == 6) {
+        uint8_t vop = out->op;
+        if (vex_map == 3U ||
+            (vex_map == 1U && (vop == 0x70 || vop == 0x71 || vop == 0x72 || vop == 0x73 ||
+                               vop == 0xc2 || vop == 0xc4 || vop == 0xc5 || vop == 0xc6))) {
+            int8_t imm = 0;
+            if (!x86_read_i8(code, max_len, &pos, &imm)) return 0;
+            out->has_imm = 1;
+            out->imm = imm;
+        }
+    }
+
+    if (pos == 0 || pos > 15U) return 0;
+    out->len = (uint8_t)pos;
+    return 1;
+}
+
+// ============================================================================
+// Windows Executable Memory & Trampoline / Patch Infrastructure
+// ============================================================================
+static uint8_t *fa_exec_page;
+static size_t   fa_exec_off;
+static volatile int32_t fa_exec_lock;
+
+static uint8_t *fa_alloc_exec_page(uintptr_t near_addr, size_t size) {
+    size_t rsz = (size + 4095ULL) & ~4095ULL;
+    if (rsz == 0) rsz = 4096ULL;
+    if (near_addr != 0) {
+        uintptr_t lo = (near_addr > 0x60000000ULL) ? (near_addr - 0x60000000ULL) : 0x10000ULL;
+        uintptr_t hi = near_addr + 0x60000000ULL;
+        if (hi < near_addr) hi = ~0ULL - 0x10000ULL;
+        uintptr_t cur = (lo + 0xFFFFULL) & ~0xFFFFULL;
+        MEMORY_BASIC_INFORMATION mbi;
+        while (cur < hi && VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+            if (mbi.State == MEM_FREE && mbi.RegionSize >= rsz) {
+                uintptr_t cand = ((uintptr_t)mbi.BaseAddress + 0xFFFFULL) & ~0xFFFFULL;
+                if (cand >= (uintptr_t)mbi.BaseAddress &&
+                    cand + rsz <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize) {
+                    void *p = VirtualAlloc((LPVOID)cand, rsz, MEM_RESERVE | MEM_COMMIT,
+                                           PAGE_EXECUTE_READWRITE);
+                    if (p) return (uint8_t *)p;
+                }
+            }
+            uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+            if (next <= cur) break;
+            cur = next;
+        }
+    }
+    return (uint8_t *)VirtualAlloc(NULL, rsz, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+}
+
+static uint8_t *fa_alloc_exec_slot(uintptr_t near_addr, size_t need) {
+    need = (need + 15ULL) & ~15ULL;
+    if (need > 4096ULL) return fa_alloc_exec_page(near_addr, need);
+    if (!fa_lock(&fa_exec_lock)) return NULL;
+    if (!fa_exec_page || fa_exec_off + need > 4096ULL) {
+        uint8_t *pg = fa_alloc_exec_page(near_addr, 4096ULL);
+        if (!pg) {
+            fa_unlock(&fa_exec_lock);
+            return NULL;
+        }
+        fa_exec_page = pg;
+        fa_exec_off = 0;
+    }
+    uint8_t *slot = fa_exec_page + fa_exec_off;
+    fa_exec_off += need;
+    fa_unlock(&fa_exec_lock);
+    return slot;
+}
+
+static int fa_patch_inplace(uintptr_t addr, const uint8_t *stub, size_t stub_len) {
+    if (!addr || !stub || stub_len == 0) return 0;
+    DWORD old_prot = 0;
+    if (!VirtualProtect((LPVOID)addr, stub_len, PAGE_EXECUTE_READWRITE, &old_prot)) return 0;
+    memcpy((void *)addr, stub, stub_len);
+    VirtualProtect((LPVOID)addr, stub_len, old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), (LPCVOID)addr, stub_len);
+    return 1;
+}
+
+static int fa_patch_entry_jmp(uintptr_t addr, void *target) {
+    uint8_t stub[14] = { 0xff, 0x25, 0, 0, 0, 0 };
+    uint64_t taddr = (uint64_t)(uintptr_t)target;
+    memcpy(stub + 6, &taddr, 8);
+    return fa_patch_inplace(addr, stub, sizeof(stub));
+}
+
+// Builds a relocated trampoline executing >= 14 bytes of the prologue then jumping back
+static void *fa_build_trampoline(uintptr_t addr, size_t func_len) {
+    if (!addr || func_len < 14U) return NULL;
+    const uint8_t *code = (const uint8_t *)addr;
+    size_t copy_len = 0;
+    while (copy_len < 14U) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + copy_len, func_len - copy_len, &ins) || ins.len == 0) {
+            return NULL;
+        }
+        copy_len += ins.len;
+    }
+    if (copy_len > 64U) return NULL;
+
+    uint8_t *slot = fa_alloc_exec_slot(addr, 128U);
+    if (!slot) return NULL;
+
+    size_t src = 0, dst = 0;
+    while (src < copy_len) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + src, copy_len - src, &ins) || ins.len == 0) {
+            return NULL;
+        }
+        uintptr_t src_ip = addr + src;
+        uintptr_t dst_ip = (uintptr_t)(slot + dst);
+        if (ins.op_class == 1 && (ins.op == 0xe8 || ins.op == 0xe9) && ins.has_imm) {
+            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.imm);
+            intptr_t rel = (intptr_t)target - (intptr_t)(dst_ip + 5U);
+            if (rel < INT32_MIN || rel > INT32_MAX) return NULL;
+            slot[dst] = ins.op;
+            int32_t r32 = (int32_t)rel;
+            memcpy(slot + dst + 1, &r32, 4);
+            dst += 5U;
+        } else if (ins.op_class == 2 && (ins.op & 0xf0U) == 0x80U && ins.has_imm) {
+            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.imm);
+            intptr_t rel = (intptr_t)target - (intptr_t)(dst_ip + 6U);
+            if (rel < INT32_MIN || rel > INT32_MAX) return NULL;
+            slot[dst] = 0x0f;
+            slot[dst + 1] = ins.op;
+            int32_t r32 = (int32_t)rel;
+            memcpy(slot + dst + 2, &r32, 4);
+            dst += 6U;
+        } else if (ins.is_branch && ins.op_class == 1 && (ins.op == 0xeb || (ins.op >= 0x70 && ins.op <= 0x7f))) {
+            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.imm);
+            if (target < addr || target >= addr + copy_len) return NULL;
+            memcpy(slot + dst, code + src, ins.len);
+            dst += ins.len;
+        } else if (ins.is_rip_rel && ins.has_disp) {
+            memcpy(slot + dst, code + src, ins.len);
+            uintptr_t target = (uintptr_t)((intptr_t)(src_ip + ins.len) + (intptr_t)ins.disp);
+            intptr_t rel = (intptr_t)target - (intptr_t)(dst_ip + ins.len);
+            if (rel < INT32_MIN || rel > INT32_MAX) return NULL;
+            int32_t r32 = (int32_t)rel;
+            // RIP-rel disp32 sits immediately before any immediate (here 0 or 1/4 bytes)
+            size_t disp_off = (size_t)ins.len - 4U;
+            if (ins.has_imm) {
+                if (ins.op == 0x80 || ins.op == 0x83 || ins.op == 0xc0 || ins.op == 0xc1 ||
+                    ins.op == 0xc6 || ins.op == 0x6b || ins.op == 0x3a || ins.op == 0x0f) {
+                    disp_off -= 1U;
+                } else {
+                    disp_off -= 4U;
+                }
+            }
+            memcpy(slot + dst + disp_off, &r32, 4);
+            dst += ins.len;
+        } else {
+            memcpy(slot + dst, code + src, ins.len);
+            dst += ins.len;
+        }
+        src += ins.len;
+    }
+
+    uint8_t back[14] = { 0xff, 0x25, 0, 0, 0, 0 };
+    uint64_t resume = (uint64_t)(addr + copy_len);
+    memcpy(back + 6, &resume, 8);
+    memcpy(slot + dst, back, 14);
+    dst += 14U;
+    FlushInstructionCache(GetCurrentProcess(), slot, dst);
+    return (void *)slot;
+}
+
+// ============================================================================
+// ElectricNetworkManager / ElectricSourceGroup Discovery (FA_EN_OPT / SPARSE / WINDOW)
+// ============================================================================
+static int fa_decode_win_enm_update(const uint8_t *code, size_t len, uintptr_t base, FaEnInfo *out) {
+    if (!code || len < 0x380U || !out) return 0;
+    int have_busy = 0, have_nets = 0, have_subs = 0, have_delta = 0;
+    int have_sg = 0, have_gs = 0, have_parent = 0, have_gpd = 0, have_upd = 0;
+    uint32_t busy_off = 0, nets_off = 0, subs_off = 0;
+    uint32_t sgb_off = 0, sge_off = 0, gsb_off = 0, gse_off = 0;
+    uint32_t sp_off = 0, np_off = 0;
+    int32_t node_delta = 0;
+    uintptr_t gpd_addr = 0, upd_addr = 0;
+
+    int pending_gsb = -1, pending_sgb = -1;
+    uint32_t last_cmp_disp = 0;
+    int saw_sub_parent_cmp = 0;
+
+    size_t pos = 0;
+    while (pos < len) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        size_t next = pos + ins.len;
+
+        // xchg [rcx + busy_off], al
+        if (!have_busy && ins.op_class == 1 && ins.op == 0x86 && ins.mem_base == 1 &&
+            ins.has_disp && ins.disp > 0 && ins.disp < 512) {
+            busy_off = (uint32_t)ins.disp;
+            have_busy = 1;
+        }
+        // lea rsi, [r13 + nets_off] (0x28)
+        if (have_busy && !have_nets && ins.op_class == 1 && ins.op == 0x8d && (ins.rex & 8U) &&
+            ins.mem_base == 13 && ins.reg == 6 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            nets_off = (uint32_t)ins.disp;
+            have_nets = 1;
+        }
+        // lea rax, [rdi + subs_off] (0x10) after nets_off
+        if (have_nets && !have_subs && ins.op_class == 1 && ins.op == 0x8d && (ins.rex & 8U) &&
+            ins.mem_base == 7 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            subs_off = (uint32_t)ins.disp;
+            have_subs = 1;
+        }
+        // lea r15, [rbx - 0x18]
+        if (have_subs && !have_delta && ins.op_class == 1 && ins.op == 0x8d && (ins.rex & 8U) &&
+            ins.mem_base == 3 && ins.reg == 15 && ins.has_disp && ins.disp < 0 && ins.disp >= -128) {
+            node_delta = ins.disp;
+            have_delta = 1;
+        }
+        // mov r12, [r15 + sgb]; mov r13, [r15 + sge]
+        if (have_delta && !have_sg && ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) &&
+            ins.mem_base == 15 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            if (ins.reg == 12) pending_sgb = ins.disp;
+            else if (ins.reg == 13 && pending_sgb >= 0 && ins.disp == pending_sgb + 8) {
+                sgb_off = (uint32_t)pending_sgb;
+                sge_off = (uint32_t)ins.disp;
+                have_sg = 1;
+            }
+        }
+        // mov rcx, [r9 + gsb]; mov r8, [r9 + gse]
+        if (have_sg && !have_gs && ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) &&
+            ins.mem_base == 9 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            if (ins.reg == 1) pending_gsb = ins.disp;
+            else if (ins.reg == 8 && pending_gsb >= 0 && ins.disp == pending_gsb + 8) {
+                gsb_off = (uint32_t)pending_gsb;
+                gse_off = (uint32_t)ins.disp;
+                have_gs = 1;
+            }
+        }
+        // mov rax, [r15 + sp_off]; cmp [rdx + np_off], rax
+        if (have_gs && !have_parent) {
+            if (ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) &&
+                ins.mem_base == 15 && ins.reg == 0 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+                last_cmp_disp = (uint32_t)ins.disp;
+                saw_sub_parent_cmp = 1;
+            } else if (saw_sub_parent_cmp && ins.op_class == 1 && ins.op == 0x39 && (ins.rex & 8U) &&
+                       ins.mem_base == 2 && ins.reg == 0 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+                sp_off = last_cmp_disp;
+                np_off = (uint32_t)ins.disp;
+                have_parent = 1;
+            }
+        }
+        // First call after parent cmp: getProductionAndDemand; second: useProductionAndDemand
+        if (have_parent && ins.op_class == 1 && ins.op == 0xe8 && ins.has_imm) {
+            uintptr_t tgt = (uintptr_t)((intptr_t)(base + next) + (intptr_t)ins.imm);
+            if (!have_gpd && pc_in_exe_text(tgt)) {
+                gpd_addr = tgt;
+                have_gpd = 1;
+            } else if (have_gpd && !have_upd && tgt != gpd_addr && pc_in_exe_text(tgt)) {
+                upd_addr = tgt;
+                have_upd = 1;
+                break;
+            }
+        }
+        pos = next;
+    }
+
+    if (!have_busy || !have_nets || !have_subs || !have_delta || !have_sg ||
+        !have_gs || !have_parent || !have_gpd || !have_upd) {
+        return 0;
+    }
+    out->mgr_busy_off     = busy_off;
+    out->mgr_nets_off     = nets_off;
+    out->net_subs_off     = subs_off;
+    out->sub_node_delta   = node_delta;
+    out->sub_grps_beg_off = sgb_off;
+    out->sub_grps_end_off = sge_off;
+    out->sub_parent_off   = sp_off;
+    // In ENM::update, node_parent_off is relative to sub_obj (same as sp_off); store relative to sub_node
+    out->node_parent_off  = (uint32_t)((int32_t)np_off + node_delta);
+    out->grp_subs_beg_off = gsb_off;
+    out->grp_subs_end_off = gse_off;
+    out->get_prod_demand_addr = gpd_addr;
+    out->use_prod_demand_addr = upd_addr;
+    out->enm_valid = 1;
+    return 1;
+}
+
+static int fa_decode_win_esg_gd(const uint8_t *code, size_t len, FaEnInfo *out) {
+    if (!code || len < 0x80U || !out) return 0;
+    int have_da = 0, have_dr = 0, have_vb = 0, have_lim = 0, have_dt = 0;
+    int have_sb = 0, have_se = 0, have_buf = 0, have_stride = 0;
+    uint32_t da_off = 0, dr_off = 0, vb_off = 0, lim_off = 0, dt_off = 0;
+    uint32_t sb_off = 0, se_off = 0, buf_off = 0, stride = 0;
+
+    size_t pos = 0;
+    while (pos < len) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        size_t next = pos + ins.len;
+
+        // cmp BYTE PTR [rcx + da_off], 0 (0x90)
+        if (!have_da && ins.op_class == 1 && ins.op == 0x80 && ins.reg == 7 &&
+            ins.mem_base == 1 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            da_off = (uint32_t)ins.disp;
+            have_da = 1;
+        }
+        // movsd xmm7, [rcx + dr_off] (0x58)
+        else if (have_da && !have_dr && ins.op_class == 2 && ins.op == 0x10 && ins.pfx_rep == 0xf2 &&
+                 ins.mem_base == 1 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            dr_off = (uint32_t)ins.disp;
+            have_dr = 1;
+        }
+        // cmp BYTE PTR [rcx + vb_off], 0 (0x61)
+        else if (have_dr && !have_vb && ins.op_class == 1 && ins.op == 0x80 && ins.reg == 7 &&
+                 ins.mem_base == 1 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            vb_off = (uint32_t)ins.disp;
+            have_vb = 1;
+        }
+        // mov rdi, [rcx + sb_off]; mov rsi, [rcx + se_off]
+        else if (have_vb && !have_se && ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) &&
+                 ins.mem_base == 1 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            if (!have_sb) { sb_off = (uint32_t)ins.disp; have_sb = 1; }
+            else if ((uint32_t)ins.disp + 8U == sb_off) { se_off = sb_off; sb_off = (uint32_t)ins.disp; have_se = 1; }
+            else if ((uint32_t)ins.disp == sb_off + 8U) { se_off = (uint32_t)ins.disp; have_se = 1; }
+        }
+        // movsd xmm0, [rdi + buf_off] (0x20)
+        else if (have_se && !have_buf && ins.op_class == 2 && ins.op == 0x10 && ins.pfx_rep == 0xf2 &&
+                 ins.mem_base == 7 && ins.has_disp && ins.disp >= 0 && ins.disp < 128 &&
+                 ins.reg == 0) {
+            buf_off = (uint32_t)ins.disp;
+            have_buf = 1;
+        }
+        // add rdi, 0x30 (stride)
+        else if (have_buf && !have_stride && ins.op_class == 1 && ins.op == 0x83 &&
+                 ins.reg == 0 && ins.rm == 7 && ins.has_imm && ins.imm >= 32 && ins.imm <= 128) {
+            stride = (uint32_t)ins.imm;
+            have_stride = 1;
+        }
+        // movsd [rbx + dt_off], xmm6 (0x88)
+        else if (have_stride && !have_dt && ins.op_class == 2 && ins.op == 0x11 && ins.pfx_rep == 0xf2 &&
+                 ins.mem_base == 3 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            dt_off = (uint32_t)ins.disp;
+            have_dt = 1;
+        }
+        // movsd xmm0, [rcx + lim_off] (0x48)
+        else if (have_dt && !have_lim && ins.op_class == 2 && ins.op == 0x10 && ins.pfx_rep == 0xf2 &&
+                 ins.mem_base == 1 && ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            lim_off = (uint32_t)ins.disp;
+            have_lim = 1;
+            break;
+        }
+        pos = next;
+    }
+
+    if (!have_da || !have_dr || !have_vb || !have_lim || !have_dt ||
+        !have_sb || !have_se || !have_buf || !have_stride) {
+        return 0;
+    }
+    out->drain_applied_off = da_off;
+    out->drain_off         = dr_off;
+    out->var_buf_off       = vb_off;
+    out->limit_off         = lim_off;
+    out->sources_beg_off   = sb_off;
+    out->sources_end_off   = se_off;
+    out->demand_total_off  = dt_off;
+    out->src_buf_off       = buf_off;
+    out->src_stride        = stride;
+    return 1;
+}
+
+static int fa_decode_win_esg_ud(const uint8_t *code, size_t len, uintptr_t base, FaEnInfo *out) {
+    if (!code || len < 0x180U || !out) return 0;
+    int have_id = 0, have_add = 0;
+    uint32_t id_off = 0;
+    uintptr_t add_fn = 0;
+
+    // Scan from the end backwards conceptually via forward scan tracking last lea rdx, [rbx + id_off] before call
+    uint32_t last_lea_disp = 0;
+    int saw_lea = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        size_t next = pos + ins.len;
+        if (ins.op_class == 1 && ins.op == 0x8d && (ins.rex & 8U) &&
+            ins.mem_base == 3 && ins.reg == 2 && ins.has_disp && ins.disp >= 0 && ins.disp < 64) {
+            last_lea_disp = (uint32_t)ins.disp;
+            saw_lea = 1;
+        } else if (saw_lea && ins.op_class == 1 && ins.op == 0xe8 && ins.has_imm) {
+            uintptr_t tgt = (uintptr_t)((intptr_t)(base + next) + (intptr_t)ins.imm);
+            if (pc_in_exe_text(tgt)) {
+                id_off = last_lea_disp;
+                add_fn = tgt;
+                have_id = 1;
+                have_add = 1;
+            }
+            saw_lea = 0;
+        }
+        pos = next;
+    }
+    if (!have_id || !have_add) return 0;
+    out->stats_id_off = id_off;
+    out->stats_add_fn = add_fn;
+    return 1;
+}
+
+static int fa_decode_win_gpd(const uint8_t *code, size_t len, uintptr_t base, FaEnInfo *out) {
+    if (!code || len < 0x60U || !out) return 0;
+    int have_prio = 0, have_pmax = 0, have_jt = 0;
+    uint32_t prio_off = 0, pmax = 0;
+    uintptr_t jt_addr = 0;
+
+    size_t pos = 0;
+    while (pos < len && pos < 0x80U) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        size_t next = pos + ins.len;
+        // movzx eax, BYTE PTR [rcx + prio_off]
+        if (!have_prio && ins.op_class == 2 && ins.op == 0xb6 && ins.mem_base == 1 &&
+            ins.has_disp && ins.disp > 0 && ins.disp < 256) {
+            prio_off = (uint32_t)ins.disp;
+            have_prio = 1;
+        }
+        // cmp eax, 8
+        else if (have_prio && !have_pmax && ins.op_class == 1 && ins.op == 0x83 &&
+                 ins.mod == 3 && ins.reg == 7 && ins.rm == 0 && ins.has_imm &&
+                 ins.imm >= 4 && ins.imm <= 15) {
+            pmax = (uint32_t)ins.imm;
+            have_pmax = 1;
+        }
+        // mov r8d, [rcx + rax*4 + jt_rva]
+        else if (have_pmax && !have_jt && ins.op_class == 1 && ins.op == 0x8b &&
+                 ins.has_sib && ins.sib_scale == 4 && ins.has_disp && ins.disp > 0) {
+            jt_addr = exe_base + (uint32_t)ins.disp;
+            have_jt = 1;
+            break;
+        }
+        pos = next;
+    }
+    if (!have_prio || !have_pmax || !have_jt) return 0;
+    if (jt_addr - exe_base >= exe_image_size) return 0;
+
+    uint32_t gd_mask = 0U, nc_mask = 0U;
+    uintptr_t gd_addr = 0;
+    for (uint32_t p = 0; p <= pmax; p++) {
+        uint32_t rva = fa_read_u32((const uint8_t *)jt_addr + (size_t)p * 4U);
+        uintptr_t tgt = exe_base + rva;
+        if (tgt < base || tgt >= base + len) return 0;
+        const uint8_t *tp = (const uint8_t *)tgt;
+        // prio 0,1: mov rcx, rdi (48 8b cf); call getDemand (e8 rel32)
+        if (tp[0] == 0x48 && tp[1] == 0x8b && tp[2] == 0xcf && tp[3] == 0xe8) {
+            int32_t rel = (int32_t)fa_read_u32(tp + 4);
+            uintptr_t ct = (uintptr_t)((intptr_t)(tgt + 8U) + (intptr_t)rel);
+            if (!pc_in_exe_text(ct)) return 0;
+            if (p <= 1U) {
+                if (gd_addr == 0) gd_addr = ct;
+                if (ct == gd_addr) gd_mask |= (1U << p);
+            } else {
+                // prio 2,3 call getProduction (pure read, no side effects)
+                nc_mask |= (1U << p);
+            }
+        } else {
+            // Check if no indirect/direct call before jmp epilogue (prio 5,6,7)
+            int has_call = 0;
+            size_t q = 0;
+            while (q < 64U && tgt + q < base + len) {
+                X86Insn in2;
+                if (!x86_decode_insn(tp + q, (base + len) - (tgt + q), &in2) || in2.len == 0) break;
+                if ((in2.op_class == 1 && in2.op == 0xe8) ||
+                    (in2.op_class == 1 && in2.op == 0xff && in2.reg == 2)) {
+                    has_call = 1;
+                    break;
+                }
+                if (in2.op_class == 1 && (in2.op == 0xe9 || in2.op == 0xeb || in2.op == 0xc3)) break;
+                q += in2.len;
+            }
+            if (!has_call) nc_mask |= (1U << p);
+        }
+    }
+    if (!gd_addr || gd_mask == 0U || (gd_mask & nc_mask) != 0U) return 0;
+    out->gd_addr          = gd_addr;
+    out->grp_prio_off     = prio_off;
+    out->prio_max         = pmax;
+    out->prio_gd_mask     = gd_mask;
+    out->prio_nocall_mask = nc_mask;
+    out->win_valid        = 1;
+    return 1;
+}
+
+static int fa_decode_win_upd(const uint8_t *code, size_t len, FaEnInfo *out) {
+    if (!code || len < 0x60U || !out) return 0;
+    uintptr_t jt_addr = 0;
+    size_t pos = 0;
+    while (pos < len && pos < 0x60U) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        if (ins.op_class == 1 && ins.op == 0x8b && ins.has_sib && ins.sib_scale == 4 &&
+            ins.has_disp && ins.disp > 0) {
+            jt_addr = exe_base + (uint32_t)ins.disp;
+            break;
+        }
+        pos += ins.len;
+    }
+    if (!jt_addr || jt_addr - exe_base >= exe_image_size) return 0;
+
+    uintptr_t ud_addr = 0;
+    for (uint32_t p = 0; p < 2U; p++) {
+        uint32_t rva = fa_read_u32((const uint8_t *)jt_addr + (size_t)p * 4U);
+        uintptr_t tgt = exe_base + rva;
+        if (tgt < (uintptr_t)code || tgt >= (uintptr_t)code + len) return 0;
+        const uint8_t *tp = (const uint8_t *)tgt;
+        // movsd xmm1, [rdx + off]; mov rcx, rbx; call useDemand
+        if (tp[0] == 0xf2 && tp[1] == 0x0f && tp[2] == 0x10 &&
+            tp[5] == 0x48 && tp[6] == 0x8b && tp[7] == 0xcb && tp[8] == 0xe8) {
+            int32_t rel = (int32_t)fa_read_u32(tp + 9);
+            uintptr_t ct = (uintptr_t)((intptr_t)(tgt + 13U) + (intptr_t)rel);
+            if (!pc_in_exe_text(ct)) return 0;
+            if (ud_addr == 0) ud_addr = ct;
+            else if (ct != ud_addr) return 0;
+        } else {
+            return 0;
+        }
+    }
+    if (!ud_addr) return 0;
+    out->ud_addr = ud_addr;
+    return 1;
+}
+
+static int discover_en(FaEnInfo *out) {
+    memset(out, 0, sizeof(*out));
+    ExeVtable vt[4];
+    int n = exe_class_vtables(".?AVElectricNetworkManager@@", vt, 4);
+    for (int i = 0; i < n; i++) {
+        uintptr_t *slots = (uintptr_t *)vt[i].vt;
+        for (int k = 0; k < 8 && pc_in_exe_text(slots[k]); k++) {
+            uint32_t flen = exe_full_function_size(slots[k]);
+            if (flen < 0x380U || flen > 0x1000U) continue;
+            FaEnInfo tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            if (!fa_decode_win_enm_update((const uint8_t *)slots[k], flen, slots[k], &tmp)) continue;
+            uint32_t gpd_len = exe_full_function_size(tmp.get_prod_demand_addr);
+            uint32_t upd_len = exe_full_function_size(tmp.use_prod_demand_addr);
+            if (!gpd_len || !upd_len) continue;
+            if (!fa_decode_win_gpd((const uint8_t *)tmp.get_prod_demand_addr, gpd_len, tmp.get_prod_demand_addr, &tmp)) continue;
+            if (!fa_decode_win_upd((const uint8_t *)tmp.use_prod_demand_addr, upd_len, &tmp)) continue;
+            uint32_t gd_len = exe_full_function_size(tmp.gd_addr);
+            uint32_t ud_len = exe_full_function_size(tmp.ud_addr);
+            if (!gd_len || !ud_len) continue;
+            if (!fa_decode_win_esg_gd((const uint8_t *)tmp.gd_addr, gd_len, &tmp)) continue;
+            if (!fa_decode_win_esg_ud((const uint8_t *)tmp.ud_addr, ud_len, tmp.ud_addr, &tmp)) continue;
+            tmp.enm_update_addr = slots[k];
+            tmp.enm_vtable_slot = &slots[k];
+            tmp.enm_len         = flen;
+            tmp.gd_len          = gd_len;
+            tmp.ud_len          = ud_len;
+            tmp.valid           = 1;
+            *out = tmp;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ============================================================================
+// EntityOrderList::update Discovery (FA_EOL_OPT)
+// ============================================================================
+static uintptr_t exe_vtable_slot_for_class(const char *rtti_name, uint32_t expected_off, uint32_t slot_idx) {
+    ExeVtable vt[8];
+    int n = exe_class_vtables(rtti_name, vt, 8);
+    for (int i = 0; i < n; i++) {
+        if (vt[i].offset != expected_off) continue;
+        uintptr_t *slots = (uintptr_t *)vt[i].vt;
+        if (pc_in_exe_text(slots[slot_idx])) return slots[slot_idx];
+    }
+    return 0;
+}
+
+static int fa_func_calls_target(uintptr_t fn, uint32_t len, uintptr_t target) {
+    const uint8_t *code = (const uint8_t *)fn;
+    for (uint32_t off = 0; off + 5U <= len; off++) {
+        if (code[off] == 0xe8) {
+            int32_t rel = (int32_t)fa_read_u32(code + off + 1);
+            uintptr_t tgt = (uintptr_t)((intptr_t)(fn + off + 5U) + (intptr_t)rel);
+            if (tgt == target) return 1;
+        }
+    }
+    return 0;
+}
+
+static uintptr_t fa_first_direct_call(uintptr_t fn, uint32_t len) {
+    const uint8_t *code = (const uint8_t *)fn;
+    size_t pos = 0;
+    while (pos < len && pos < 128U) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
+        if (ins.op_class == 1 && ins.op == 0xe8 && ins.has_imm) {
+            uintptr_t tgt = (uintptr_t)((intptr_t)(fn + pos + ins.len) + (intptr_t)ins.imm);
+            if (pc_in_exe_text(tgt)) return tgt;
+        }
+        pos += ins.len;
+    }
+    return 0;
+}
+
+static int discover_eol(FaEolInfo *out, FaEolSyms *syms) {
+    memset(out, 0, sizeof(*out));
+    memset(syms, 0, sizeof(*syms));
+
+    syms->inserter_upd   = exe_vtable_slot_for_class(".?AVInserter@@",          0xb0U, 6U);
+    syms->crafting_upd   = exe_vtable_slot_for_class(".?AVAssemblingMachine@@", 0xb0U, 6U);
+    uintptr_t fur_upd    = exe_vtable_slot_for_class(".?AVFurnace@@",           0xb0U, 6U);
+    syms->lab_upd        = exe_vtable_slot_for_class(".?AVLab@@",               0xb0U, 6U);
+    syms->asteroid_upd   = exe_vtable_slot_for_class(".?AVAsteroid@@",          0xb0U, 6U);
+    syms->projectile_upd = exe_vtable_slot_for_class(".?AVProjectile@@",        0x80U, 6U);
+    syms->acoll_upd      = exe_vtable_slot_for_class(".?AVAsteroidCollector@@", 0xb0U, 6U);
+    syms->radar_upd      = exe_vtable_slot_for_class(".?AVRadar@@",             0xb0U, 6U);
+
+    if (!syms->inserter_upd || !syms->crafting_upd || fur_upd != syms->crafting_upd ||
+        !syms->lab_upd || !syms->asteroid_upd || !syms->projectile_upd ||
+        !syms->acoll_upd || !syms->radar_upd) {
+        return 0;
+    }
+    uint32_t lab_upd_len = exe_full_function_size(syms->lab_upd);
+    uint32_t ast_upd_len = exe_full_function_size(syms->asteroid_upd);
+    if (!lab_upd_len || !ast_upd_len) return 0;
+    syms->lab_perf     = fa_first_direct_call(syms->lab_upd, lab_upd_len);
+    syms->ast_check_fn = fa_first_direct_call(syms->asteroid_upd, ast_upd_len);
+    if (!syms->lab_perf || !syms->ast_check_fn) return 0;
+
+    // Scan executable sections for EntityOrderList::update calling inserter/crafting/projectile/acoll/radar
+    for (int s = 0; s < exe_x_count; s++) {
+        uintptr_t p = exe_x_start[s];
+        uintptr_t end = exe_x_end[s];
+        for (; p + 5U <= end; p++) {
+            if (*(const uint8_t *)p != 0xe8) continue;
+            int32_t rel = (int32_t)fa_read_u32((const uint8_t *)p + 1);
+            uintptr_t tgt = (uintptr_t)((intptr_t)(p + 5U) + (intptr_t)rel);
+            if (tgt != syms->inserter_upd) continue;
+            const RUNTIME_FUNCTION *rf = exe_function_at(p);
+            if (!rf) continue;
+            uintptr_t fn = exe_base + rf->BeginAddress;
+            uint32_t flen = exe_full_function_size(fn);
+            if (flen < 4096U) continue;
+            if (fa_func_calls_target(fn, flen, syms->crafting_upd) &&
+                fa_func_calls_target(fn, flen, syms->projectile_upd) &&
+                fa_func_calls_target(fn, flen, syms->acoll_upd) &&
+                fa_func_calls_target(fn, flen, syms->radar_upd)) {
+                out->addr = fn;
+                out->func_len = flen;
+                break;
+            }
+        }
+        if (out->addr) break;
+    }
+    if (!out->addr) return 0;
+
+    // Find standalone Lab and Asteroid helper functions called by EntityOrderList::update
+    const uint8_t *code = (const uint8_t *)out->addr;
+    for (uint32_t off = 0; off + 5U <= out->func_len; off++) {
+        if (code[off] != 0xe8) continue;
+        int32_t rel = (int32_t)fa_read_u32(code + off + 1);
+        uintptr_t tgt = (uintptr_t)((intptr_t)(out->addr + off + 5U) + (intptr_t)rel);
+        if (!pc_in_exe_text(tgt)) continue;
+        uint32_t tlen = exe_full_function_size(tgt);
+        if (tlen < 0x100U || tlen > 0x600U) continue;
+        if (!out->lab_helper_addr && fa_func_calls_target(tgt, tlen, syms->lab_perf)) {
+            out->lab_helper_addr = tgt;
+            out->lab_helper_len  = tlen;
+        } else if (!out->ast_helper_addr && fa_func_calls_target(tgt, tlen, syms->ast_check_fn)) {
+            out->ast_helper_addr = tgt;
+            out->ast_helper_len  = tlen;
+        }
+        if (out->lab_helper_addr && out->ast_helper_addr) break;
+    }
+
+    out->valid = 1;
+    return 1;
+}
+
+// ============================================================================
+// Radar::scanSector & Util::mortonIndex Discovery (FA_RADAR_OPT / FA_RADAR_SCAN)
+// ============================================================================
+static uint32_t fa_measure_leaf_func_len(uintptr_t fn) {
+    if (!pc_in_exe_text(fn)) return 0;
+    const uint8_t *code = (const uint8_t *)fn;
+    size_t pos = 0;
+    while (pos < 256U) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, 256U - pos, &ins) || ins.len == 0) return 0;
+        pos += ins.len;
+        if (ins.is_ret) return (uint32_t)pos;
+    }
+    return 0;
+}
+
+static int fa_decode_morton_index(uintptr_t addr, uint32_t len, FaRadarInfo *out) {
+    if (!addr || len < 47U || len > 256U || !out) return 0;
+    const uint8_t *code = (const uint8_t *)addr;
+    int table_loads = 0;
+    uintptr_t table_addr = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) return 0;
+        size_t next = pos + ins.len;
+        if (ins.op_class == 1 && ins.op == 0x8d && (ins.rex & 8U) && ins.is_rip_rel && ins.has_disp) {
+            table_addr = (uintptr_t)((intptr_t)(addr + next) + (intptr_t)ins.disp);
+        } else if (table_addr && ins.op_class == 1 && (ins.op == 0x8b || ins.op == 0x0b) &&
+                   ins.has_sib && ins.sib_scale == 8) {
+            table_loads++;
+        }
+        pos = next;
+    }
+    if (!table_addr || table_loads < 8) return 0;
+    if (table_addr - exe_base >= exe_image_size ||
+        exe_image_size - (table_addr - exe_base) < 256U * 8U) {
+        return 0;
+    }
+    const uint64_t *tbl = (const uint64_t *)table_addr;
+    if (tbl[0] != 0ULL || tbl[1] != 1ULL || tbl[2] != 4ULL || tbl[3] != 5ULL || tbl[255] != 0x5555ULL) {
+        return 0;
+    }
+    out->addr       = addr;
+    out->func_len   = len;
+    out->table_addr = table_addr;
+    out->valid      = 1;
+    return 1;
+}
+
+static uintptr_t fa_find_radar_scan_sector(void) {
+    uintptr_t radar_upd = exe_vtable_slot_for_class(".?AVRadar@@", 0xb0U, 6U);
+    if (!radar_upd) return 0;
+    uint32_t upd_len = exe_full_function_size(radar_upd);
+    if (upd_len < 64U) return 0;
+    const uint8_t *code = (const uint8_t *)radar_upd;
+    for (uint32_t off = 0; off + 5U <= upd_len; off++) {
+        if (code[off] != 0xe8) continue;
+        int32_t rel = (int32_t)fa_read_u32(code + off + 1);
+        uintptr_t tgt = (uintptr_t)((intptr_t)(radar_upd + off + 5U) + (intptr_t)rel);
+        if (!pc_in_exe_text(tgt)) continue;
+        uint32_t tlen = exe_full_function_size(tgt);
+        if (tlen < 0x200U || tlen > 0x800U) continue;
+        // Verify CircleIterator::directions reference and mortonIndex call followed by shr rdx, 6
+        const uint8_t *sc = (const uint8_t *)tgt;
+        int has_dirs = 0, has_morton = 0;
+        size_t pos = 0;
+        while (pos < tlen) {
+            X86Insn ins;
+            if (!x86_decode_insn(sc + pos, tlen - pos, &ins) || ins.len == 0) break;
+            size_t next = pos + ins.len;
+            if (ins.op_class == 1 && ins.op == 0x8d && ins.is_rip_rel && ins.has_disp) {
+                uintptr_t da = (uintptr_t)((intptr_t)(tgt + next) + (intptr_t)ins.disp);
+                if (da - exe_base < exe_image_size && exe_image_size - (da - exe_base) >= 32U) {
+                    static const int32_t exp_dirs[8] = { 1, 0, 0, 1, -1, 0, 0, -1 };
+                    if (memcmp((const void *)da, exp_dirs, sizeof(exp_dirs)) == 0) {
+                        has_dirs = 1;
+                    }
+                }
+            }
+            if (ins.op_class == 1 && ins.op == 0xe8 && ins.has_imm && next + 7U <= tlen) {
+                if (sc[next] == 0x48 && sc[next + 1] == 0x8b && sc[next + 2] == 0xd0 &&
+                    sc[next + 3] == 0x48 && sc[next + 4] == 0xc1 && sc[next + 5] == 0xea && sc[next + 6] == 0x06) {
+                    has_morton = 1;
+                }
+            }
+            pos = next;
+        }
+        if (has_dirs && has_morton) return tgt;
+    }
+    return 0;
+}
+
+static int discover_radar(FaRadarInfo *out) {
+    memset(out, 0, sizeof(*out));
+    uintptr_t scan = fa_find_radar_scan_sector();
+    if (!scan) return 0;
+    uint32_t slen = exe_full_function_size(scan);
+    const uint8_t *sc = (const uint8_t *)scan;
+    for (uint32_t off = 0; off + 12U <= slen; off++) {
+        if (sc[off] == 0xe8 &&
+            sc[off + 5] == 0x48 && sc[off + 6] == 0x8b && sc[off + 7] == 0xd0 &&
+            sc[off + 8] == 0x48 && sc[off + 9] == 0xc1 && sc[off + 10] == 0xea && sc[off + 11] == 0x06) {
+            int32_t rel = (int32_t)fa_read_u32(sc + off + 1);
+            uintptr_t morton = (uintptr_t)((intptr_t)(scan + off + 5U) + (intptr_t)rel);
+            uint32_t mlen = fa_measure_leaf_func_len(morton);
+            if (fa_decode_morton_index(morton, mlen, out)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int discover_radar_scan(FaRadarScanInfo *out) {
+    memset(out, 0, sizeof(*out));
+    uintptr_t scan = fa_find_radar_scan_sector();
+    if (!scan) return 0;
+    uint32_t slen = exe_full_function_size(scan);
+    if (slen < 0x200U || slen > 0x800U) return 0;
+    const uint8_t *sc = (const uint8_t *)scan;
+
+    int have_hook = 0, have_sel = 0, have_miss = 0, have_req = 0;
+    uintptr_t hook_addr = 0, sel_exit = 0, miss_exit = 0, req_addr = 0;
+    uint32_t radar_slot = 0, chart_slot = 0, radius_slot = 0, sel_slot = 0, miss_slot = 0;
+    uint32_t ent_surf_off = 0, surf_idx_off = 0, surf_mgs_off = 0, mgs_w_off = 0, mgs_h_off = 0;
+    uint32_t chart_req_beg = 0, chart_req_end = 0, chart_cols = 0, chart_xlo = 0, chart_xhi = 0;
+
+    size_t pos = 0;
+    while (pos < slen) {
+        X86Insn ins;
+        if (!x86_decode_insn(sc + pos, slen - pos, &ins) || ins.len == 0) break;
+        size_t next = pos + ins.len;
+
+        // First test eax, eax; js sel_exit -> hook_addr is right after js!
+        if (!have_hook && pos >= 2U && sc[pos - 2] == 0x85 && sc[pos - 1] == 0xc0 &&
+            ins.op_class == 2 && ins.op == 0x88 && ins.has_imm) {
+            sel_exit = (uintptr_t)((intptr_t)(scan + next) + (intptr_t)ins.imm);
+            hook_addr = scan + next;
+            have_hook = 1;
+            have_sel = 1;
+        }
+        // mov [rsp + chart_slot], rax (0xd8) right after first getChartSafe call
+        if (!chart_slot && ins.op_class == 1 && ins.op == 0x89 && (ins.rex & 8U) &&
+            ins.mem_base == 4 && ins.reg == 0 && ins.has_disp && ins.disp >= 0x80 && ins.disp < 0x200) {
+            chart_slot = (uint32_t)ins.disp;
+        }
+        // mov [rsp + radius_slot], eax (0xc8)
+        if (!radius_slot && chart_slot && ins.op_class == 1 && ins.op == 0x89 && !(ins.rex & 8U) &&
+            ins.mem_base == 4 && ins.reg == 0 && ins.has_disp && ins.disp >= 0x80 && ins.disp < 0x200) {
+            radius_slot = (uint32_t)ins.disp;
+        }
+        // mov [rsp + sel_slot], r14d (0xd0)
+        if (!sel_slot && ins.op_class == 1 && ins.op == 0x89 && !(ins.rex & 8U) &&
+            ins.mem_base == 4 && ins.reg == 14 && ins.has_disp && ins.disp >= 0x80 && ins.disp < 0x200) {
+            sel_slot = (uint32_t)ins.disp;
+        }
+        // Inside hook block: mov rax, [rsp + radar_slot]; mov rax, [rax + ent_surf_off]; mov rcx, [rax + surf_mgs_off]; mov eax, [rcx + mgs_w_off]
+        if (have_hook && !radar_slot && scan + pos == hook_addr &&
+            ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) && ins.mem_base == 4 && ins.has_disp) {
+            radar_slot = (uint32_t)ins.disp;
+        }
+        if (have_hook && radar_slot && !ent_surf_off &&
+            ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) && ins.mem_base == 0 && ins.has_disp && ins.disp > 0) {
+            ent_surf_off = (uint32_t)ins.disp;
+        }
+        if (have_hook && ent_surf_off && !surf_mgs_off &&
+            ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) && ins.mem_base == 0 && ins.reg == 1 && ins.has_disp && ins.disp > 0) {
+            surf_mgs_off = (uint32_t)ins.disp;
+        }
+        if (have_hook && surf_mgs_off && !mgs_w_off &&
+            ins.op_class == 1 && ins.op == 0x8b && !(ins.rex & 8U) && ins.mem_base == 1 && ins.reg == 0 && ins.has_disp && ins.disp > 0) {
+            mgs_w_off = (uint32_t)ins.disp;
+        }
+        if (have_hook && mgs_w_off && !mgs_h_off &&
+            ins.op_class == 1 && ins.op == 0x8b && !(ins.rex & 8U) && ins.mem_base == 1 && ins.reg == 14 && ins.has_disp && ins.disp > 0) {
+            mgs_h_off = (uint32_t)ins.disp;
+        }
+        // mov edx, [rdx + surf_idx_off] (0x28)
+        if (!surf_idx_off && ins.op_class == 1 && ins.op == 0x8b && !(ins.rex & 8U) &&
+            ins.mem_base == 2 && ins.reg == 2 && ins.has_disp && ins.disp > 0 && ins.disp < 0x100) {
+            surf_idx_off = (uint32_t)ins.disp;
+        }
+        // chart_req_beg_off (0x58), chart_req_end_off (0x60)
+        if (have_hook && !chart_req_beg && ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) &&
+            ins.mem_base == 9 && ins.reg == 1 && ins.has_disp && ins.disp > 0 && ins.disp < 0x100) {
+            chart_req_beg = (uint32_t)ins.disp;
+        }
+        if (chart_req_beg && !chart_req_end && ins.op_class == 1 && ins.op == 0x8b && (ins.rex & 8U) &&
+            ins.mem_base == 9 && ins.reg == 0 && ins.has_disp && ins.disp >= 0 && (uint32_t)ins.disp == chart_req_beg + 8U) {
+            chart_req_end = (uint32_t)ins.disp;
+        }
+        // chart_xlo_off (0x20), chart_xhi_off (0x24), chart_cols_off (0x18)
+        if (chart_req_end && !chart_xlo && ins.op_class == 1 && ins.op == 0x63 && (ins.rex & 8U) &&
+            ins.mem_base == 9 && ins.reg == 0 && ins.has_disp && ins.disp > 0 && ins.disp < 0x80) {
+            chart_xlo = (uint32_t)ins.disp;
+        }
+        if (chart_xlo && !chart_xhi && ins.op_class == 1 && ins.op == 0x3b &&
+            ins.mem_base == 9 && ins.reg == 6 && ins.has_disp && ins.disp >= 0 && (uint32_t)ins.disp == chart_xlo + 4U) {
+            chart_xhi = (uint32_t)ins.disp;
+        }
+        if (chart_xhi && !chart_cols && ins.op_class == 1 && ins.op == 0x03 && (ins.rex & 8U) &&
+            ins.mem_base == 9 && ins.reg == 2 && ins.has_disp && ins.disp > 0 && ins.disp < 0x80) {
+            chart_cols = (uint32_t)ins.disp;
+        }
+        // missing_exit: first mov r8d, r10d; lea rdx, [rsp+miss_slot]; mov rcx, r9; call req_addr (after sel_exit)
+        if (have_sel && !have_miss && scan + pos > sel_exit &&
+            pos + 16U <= slen &&
+            sc[pos] == 0x45 && sc[pos + 1] == 0x8b && sc[pos + 2] == 0xc2 &&
+            sc[pos + 3] == 0x48 && sc[pos + 4] == 0x8d && sc[pos + 5] == 0x54 && sc[pos + 6] == 0x24 &&
+            sc[pos + 8] == 0x49 && sc[pos + 9] == 0x8b && sc[pos + 10] == 0xc9 &&
+            sc[pos + 11] == 0xe8) {
+            miss_exit = scan + pos;
+            miss_slot = sc[pos + 7];
+            int32_t rel = (int32_t)fa_read_u32(sc + pos + 12);
+            req_addr = (uintptr_t)((intptr_t)(miss_exit + 16U) + (intptr_t)rel);
+            have_miss = 1;
+            have_req = pc_in_exe_text(req_addr);
+        }
+        pos = next;
+    }
+
+    if (!have_hook || !have_sel || !have_miss || !have_req ||
+        !radar_slot || !chart_slot || !radius_slot || !sel_slot || !miss_slot ||
+        !ent_surf_off || !surf_idx_off || !surf_mgs_off || !mgs_w_off || !mgs_h_off ||
+        !chart_req_beg || !chart_req_end || !chart_cols || !chart_xlo || !chart_xhi) {
+        return 0;
+    }
+
+    // Measure whole-instruction hook_len >= 14 at hook_addr (must have zero RIP-rel insns)
+    size_t hlen = 0;
+    while (hlen < 14U) {
+        X86Insn ins;
+        if (!x86_decode_insn((const uint8_t *)(hook_addr + hlen), 32U - hlen, &ins) || ins.len == 0) return 0;
+        if (ins.is_rip_rel || ins.is_branch) return 0;
+        hlen += ins.len;
+    }
+    if (hlen > sizeof(out->hook_orig)) return 0;
+
+    // Measure whole-instruction sel_len >= 14 at selected_exit (for Mode 2)
+    size_t sl = 0;
+    while (sl < 14U && sel_exit + sl < scan + slen) {
+        X86Insn ins;
+        if (!x86_decode_insn((const uint8_t *)(sel_exit + sl), 32U - sl, &ins) || ins.len == 0) break;
+        if (ins.is_rip_rel || ins.is_branch) break;
+        sl += ins.len;
+    }
+
+    // Verify no branch in scanSector targets interior of hook_addr..hook_addr+hlen
+    pos = 0;
+    while (pos < slen) {
+        X86Insn ins;
+        if (!x86_decode_insn(sc + pos, slen - pos, &ins) || ins.len == 0) break;
+        size_t next = pos + ins.len;
+        if (ins.is_branch && ins.has_imm) {
+            uintptr_t tgt = (uintptr_t)((intptr_t)(scan + next) + (intptr_t)ins.imm);
+            if (tgt > hook_addr && tgt < hook_addr + hlen) return 0;
+        }
+        pos = next;
+    }
+
+    out->addr              = scan;
+    out->func_len          = slen;
+    out->hook_addr         = hook_addr;
+    out->hook_len          = (uint32_t)hlen;
+    out->resume_addr       = hook_addr + hlen;
+    out->selected_exit     = sel_exit;
+    out->missing_exit      = miss_exit;
+    out->sel_len           = (uint32_t)sl;
+    out->sel_resume        = sel_exit + sl;
+    out->miss_len          = 16U;
+    out->miss_resume       = miss_exit + 16U;
+    out->radar_slot        = radar_slot;
+    out->chart_slot        = chart_slot;
+    out->radius_slot       = radius_slot;
+    out->sel_slot          = sel_slot;
+    out->miss_slot         = miss_slot;
+    out->ent_surf_off      = ent_surf_off;
+    out->surf_idx_off      = surf_idx_off;
+    out->surf_mgs_off      = surf_mgs_off;
+    out->mgs_w_off         = mgs_w_off;
+    out->mgs_h_off         = mgs_h_off;
+    out->chart_req_beg_off = chart_req_beg;
+    out->chart_req_end_off = chart_req_end;
+    out->chart_cols_off    = chart_cols;
+    out->chart_xlo_off     = chart_xlo;
+    out->chart_xhi_off     = chart_xhi;
+    out->req_chunk_addr    = req_addr;
+    memcpy(out->hook_orig, (const void *)hook_addr, hlen);
+    if (sl >= 14U && sl <= sizeof(out->sel_orig)) {
+        memcpy(out->sel_orig, (const void *)sel_exit, sl);
+        memcpy(out->miss_orig, (const void *)miss_exit, 16U);
+        out->diag_valid = 1;
+    }
+    out->valid = 1;
+    return 1;
+}

@@ -71,7 +71,14 @@ See [huge-page configuration](docs/HUGE_PAGES.md) for Windows Pro/Enterprise (`s
 
 ## Optional optimizations
 
+- `FA_ALL_OPT=1`: convenience flag that enables the full recommended Factorio 2.1.28 optimization stack (`FA_CB_OPT=2`, `FA_EN_OPT=1`, `FA_EOL_OPT=2`, `FA_EN_SPARSE=1`, `FA_RADAR_OPT=1`, `FA_EN_WINDOW=1`, `FA_RADAR_SCAN=4`). Individual environment variables override the defaults set by `FA_ALL_OPT`.
 - `FA_CB_OPT`: batches Factorio 2.x control behavior updates (`1` temporal prefetching, `2` non-temporal body prefetching, `3` batching only). Primarily benefits circuit- and combinator-heavy factories. Disabled by default (`0`).
+- `FA_EN_OPT`: bit-identical AVX2 `ElectricSourceGroup::getDemand` & `useDemand` detours (`1` prefetch, `2` zero-skip + prefetch, `3` zero-skip only). Requires AVX2. Disabled by default (`0`).
+- `FA_EN_SPARSE`: sparse full-power energy replay scoped to `ElectricNetworkManager::update` (`1` replay with prefetch, `2` diagnostic, `3` replay without prefetch; `FA_EN_SPARSE_THRESH`, default `25`). Disabled by default (`0`).
+- `FA_EN_WINDOW`: network-scoped parallel `getDemand` window using Win32 worker threads + `RtlWaitOnAddress` (`1` 2-way LPT, `4`/`5` 3-way/4-way LPT; `FA_EN_WINDOW_MIN`, default `4096`). Disabled by default (`0`).
+- `FA_EOL_OPT`: synchronous main-thread AMAC inner-loop prefetch bridges for the 8 hot entity lists (`1` 6-list, `2` 8-list, `3` 8-list deep; `FA_EOL_MASK` bitmask override). Disabled by default (`0`).
+- `FA_RADAR_OPT`: BMI2 `PDEP` replacement for `Util::mortonIndex` (`1` 47 B in-place stub, `2` diagnostic verifier, `3` detour). Requires BMI2. Disabled by default (`0`).
+- `FA_RADAR_SCAN`: `Radar::scanSector` sector search geometry optimization (`1` ordered axes, `2` shadow verifier, `3` ordered+prefetch, `4` columns-first recommended, `5` columns-first+prefetch). Requires BMI2. Disabled by default (`0`).
 
 Recommended starting points when testing `FA_CB_OPT`:
 

@@ -13,11 +13,19 @@
   #define FA_EXPORT        __declspec(dllexport)
   #define FA_HOOK_FN       FA_NOINLINE
   #define FA_WORKER_FN     FA_NOINLINE
+  #define FA_AVX2_FN       FA_NOINLINE
+  #define FA_AVX2_INLINE   static __forceinline
+  #define FA_BMI2_FN       FA_NOINLINE
+  #define FA_BMI2_INLINE   static __forceinline
 #else
   // GCC inlines nothing that may use AVX into the hooks, which are built without it
   #define FA_INLINE        static inline __attribute__((always_inline, target("no-avx")))
   #define FA_NOINLINE      __attribute__((noinline))
   #define FA_WORKER_FN     __attribute__((noinline, target("no-avx")))
+  #define FA_AVX2_FN       __attribute__((noinline, target("avx2")))
+  #define FA_AVX2_INLINE   static inline __attribute__((always_inline, target("avx2")))
+  #define FA_BMI2_FN       __attribute__((noinline, target("bmi2")))
+  #define FA_BMI2_INLINE   static inline __attribute__((always_inline, target("bmi2")))
   #define FA_ALIGNED(n)    __attribute__((aligned(n)))
   #define FA_LIKELY(x)     __builtin_expect(!!(x), 1)
   #define FA_UNLIKELY(x)   __builtin_expect(!!(x), 0)
@@ -254,6 +262,149 @@ FA_INLINE void fa_prefetch_nta(const void *p) {
     _mm_prefetch((const char *)p, _MM_HINT_NTA);
 #else
     __builtin_prefetch(p, 0, 0);
+#endif
+}
+
+// Plain static inline (no target("no-avx")) so AVX2/BMI2 functions can also call these safely
+static inline uint64_t fa_rdtsc(void) {
+#ifdef _MSC_VER
+    return __rdtsc();
+#else
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#endif
+}
+
+static inline uint32_t fa_simd_atomic_load_u32_acq(volatile uint32_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    uint32_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline uint32_t fa_simd_atomic_load_u32_seqcst(volatile uint32_t *p) {
+#ifdef _MSC_VER
+    return (uint32_t)_InterlockedOr((volatile long *)p, 0L);
+#else
+    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline void fa_simd_atomic_store_u32_rel(volatile uint32_t *p, uint32_t v) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    *p = v;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+static inline void fa_simd_atomic_store_u32_seqcst(volatile uint32_t *p, uint32_t v) {
+#ifdef _MSC_VER
+    (void)_InterlockedExchange((volatile long *)p, (long)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline void fa_simd_atomic_store_u32_relaxed(volatile uint32_t *p, uint32_t v) {
+#ifdef _MSC_VER
+    *p = v;
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline uint32_t fa_simd_atomic_fetch_add_u32_seqcst(volatile uint32_t *p, uint32_t add) {
+#ifdef _MSC_VER
+    return (uint32_t)_InterlockedExchangeAdd((volatile long *)p, (long)add);
+#else
+    return __atomic_fetch_add(p, add, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline int32_t fa_simd_atomic_load_i32_acq(volatile int32_t *p) {
+#ifdef _MSC_VER
+    _ReadWriteBarrier();
+    int32_t v = *p;
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline uint64_t fa_simd_atomic_fetch_add_u64_relaxed(volatile uint64_t *p, uint64_t add) {
+#ifdef _MSC_VER
+    return (uint64_t)_InterlockedExchangeAdd64((volatile long long *)p, (long long)add);
+#else
+    return __atomic_fetch_add(p, add, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline uint64_t fa_simd_atomic_load_u64_relaxed(volatile uint64_t *p) {
+#ifdef _MSC_VER
+    return *p;
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline uint8_t fa_simd_atomic_load_u8_relaxed(volatile uint8_t *p) {
+#ifdef _MSC_VER
+    return *p;
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+static int fa_has_avx2(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return 0;
+    __cpuid(r, 1);
+    if ((r[2] & (1 << 27)) == 0) return 0; // OSXSAVE
+    unsigned __int64 xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ULL) != 0x6ULL) return 0; // XMM + YMM state
+    __cpuidex(r, 7, 0);
+    return (r[1] >> 5) & 1; // AVX2
+#else
+    uint32_t a = 0, b, c = 0, d;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (a < 7U) return 0;
+    a = 1U; c = 0U;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if ((c & (1U << 27)) == 0U) return 0;
+    uint32_t xlo, xhi;
+    __asm__ volatile ("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((xlo & 0x6U) != 0x6U) return 0;
+    a = 7U; c = 0U;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return (int)((b >> 5) & 1U);
+#endif
+}
+
+static int fa_has_bmi2(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return 0;
+    __cpuidex(r, 7, 0);
+    return (r[1] >> 8) & 1; // BMI2
+#else
+    uint32_t a = 0, b, c = 0, d;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (a < 7U) return 0;
+    a = 7U; c = 0U;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return (int)((b >> 8) & 1U);
 #endif
 }
 

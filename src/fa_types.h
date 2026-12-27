@@ -252,6 +252,115 @@ typedef struct {
     int        goocb_valid;
 } FaCbmInfo;
 
+// Discovered layout of ElectricSourceGroup & ElectricNetworkManager for FA_EN_OPT / FA_EN_SPARSE / FA_EN_WINDOW
+typedef struct {
+    uintptr_t  gd_addr;
+    uintptr_t  ud_addr;
+    uintptr_t  enm_update_addr;
+    uintptr_t *enm_vtable_slot;
+    uintptr_t  get_prod_demand_addr;
+    uintptr_t  use_prod_demand_addr;
+    uintptr_t  stats_add_fn;
+    uint32_t   gd_len;
+    uint32_t   ud_len;
+    uint32_t   enm_len;
+    uint32_t   drain_applied_off;
+    uint32_t   drain_off;
+    uint32_t   var_buf_off;
+    uint32_t   limit_off;
+    uint32_t   sources_beg_off;
+    uint32_t   sources_end_off;
+    uint32_t   demand_total_off;
+    uint32_t   src_buf_off;
+    uint32_t   src_stride;
+    uint32_t   stats_id_off;
+    // ElectricNetworkManager / ElectricNetwork / ElectricSubNetwork window walk fields
+    uint32_t   mgr_busy_off;
+    uint32_t   mgr_nets_off;
+    uint32_t   net_subs_off;
+    int32_t    sub_node_delta;
+    uint32_t   sub_grps_beg_off;
+    uint32_t   sub_grps_end_off;
+    uint32_t   sub_parent_off;
+    uint32_t   node_parent_off;
+    uint32_t   grp_subs_beg_off;
+    uint32_t   grp_subs_end_off;
+    uint32_t   grp_prio_off;
+    uint32_t   prio_max;
+    uint32_t   prio_gd_mask;
+    uint32_t   prio_nocall_mask;
+    int        valid;
+    int        enm_valid;
+    int        win_valid;
+} FaEnInfo;
+
+// Discovered EntityOrderList::update info for FA_EOL_OPT
+typedef struct {
+    uintptr_t addr;
+    uint32_t  func_len;
+    uintptr_t lab_helper_addr;
+    uint32_t  lab_helper_len;
+    uintptr_t ast_helper_addr;
+    uint32_t  ast_helper_len;
+    int       valid;
+} FaEolInfo;
+
+typedef struct {
+    uintptr_t inserter_upd;
+    uintptr_t crafting_upd;
+    uintptr_t lab_upd;
+    uintptr_t lab_perf;
+    uintptr_t asteroid_upd;
+    uintptr_t ast_check_fn;
+    uintptr_t projectile_upd;
+    uintptr_t acoll_upd;
+    uintptr_t radar_upd;
+} FaEolSyms;
+
+// Discovered Util::mortonIndex leaf function for FA_RADAR_OPT
+typedef struct {
+    uintptr_t addr;
+    uint32_t  func_len;
+    uintptr_t table_addr;
+    int       valid;
+} FaRadarInfo;
+
+// Discovered Radar::scanSector mid-function hook info for FA_RADAR_SCAN
+typedef struct {
+    uintptr_t addr;
+    uint32_t  func_len;
+    uintptr_t hook_addr;
+    uint32_t  hook_len;
+    uintptr_t resume_addr;
+    uintptr_t selected_exit;
+    uintptr_t missing_exit;
+    uint32_t  sel_len;
+    uint32_t  miss_len;
+    uintptr_t sel_resume;
+    uintptr_t miss_resume;
+    uint32_t  radar_slot;
+    uint32_t  chart_slot;
+    uint32_t  radius_slot;
+    uint32_t  sel_slot;
+    uint32_t  miss_slot;
+    uint32_t  ent_surf_off;
+    uint32_t  surf_idx_off;
+    uint32_t  surf_mgs_off;
+    uint32_t  mgs_w_off;
+    uint32_t  mgs_h_off;
+    uint32_t  chart_req_beg_off;
+    uint32_t  chart_req_end_off;
+    uint32_t  chart_cols_off;
+    uint32_t  chart_xlo_off;
+    uint32_t  chart_xhi_off;
+    uintptr_t req_chunk_addr;
+    uint8_t   hook_orig[32];
+    uint8_t   sel_orig[32];
+    uint8_t   miss_orig[32];
+    int       valid;
+    int       diag_valid;
+} FaRadarScanInfo;
+
 static uint8_t          *pool_base;
 static volatile uint64_t pool_size;
 static volatile uint64_t pool_large_bytes;
@@ -322,6 +431,22 @@ static FaCbmInfo         fa_cbm;
 static int               cb_detour_active;
 static int               cb_write_active;
 
+static FaEnInfo          fa_en;
+static int               en_detour_active;
+static int               en_sparse_active;
+static int               en_window_diag_active;
+static int               en_window_par_active;
+
+static FaEolInfo         fa_eol;
+static FaEolSyms         fa_eol_syms;
+static int               eol_opt_count;
+
+static FaRadarInfo       fa_radar;
+static int               radar_opt_active;
+
+static FaRadarScanInfo   fa_radar_scan;
+static int               radar_scan_active;
+
 static OsAllocEntry     *os_table;
 static uint32_t          os_cap;
 static volatile uint32_t os_count;
@@ -360,6 +485,16 @@ static int               cfg_cb_batch     = 64; // 8..128
 static int               cfg_cb_d1        = 16;
 static int               cfg_cb_d2        = 10;
 static int               cfg_cb_d3        = 4;
+static int               cfg_all_opt      = 0;
+static int               cfg_en_opt       = 0;
+static int               cfg_en_sparse    = 0;
+static int               cfg_en_sparse_thresh = 25;
+static int               cfg_en_window    = 0;
+static int               cfg_en_window_min = 4096;
+static int               cfg_eol_opt      = 0;
+static int               cfg_eol_mask     = 0;
+static int               cfg_radar_opt    = 0;
+static int               cfg_radar_scan   = 0;
 static int               cfg_stats        = 0;
 static volatile int32_t  init_state       = 0;
 static volatile int32_t  main_thread_claimed = 0;
@@ -574,5 +709,14 @@ static void meta_free(void *p, size_t bytes) {
 
 static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageMeta *pm);
 static void patch_iat_entry(void **slot, void *replacement, void **save_orig);
+static void install_en_detours(void);
+static void fa_en_sparse_format_stats(char *buf, size_t cap);
+static void fa_en_window_format_stats(char *buf, size_t cap);
+static void fa_en_window_shutdown(int is_process_exit);
+static void install_eol_opt_detours(void);
+static void install_radar_detour(void);
+static void fa_radar_format_stats(char *buf, size_t cap);
+static void install_radar_scan_detour(void);
+static void fa_radar_scan_format_stats(char *buf, size_t cap);
 
 #endif

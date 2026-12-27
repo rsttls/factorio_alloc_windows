@@ -391,4 +391,8 @@ static void install_process_hooks(void) {
         }
     }
     install_cbm_worker();
+    install_en_detours();
+    install_eol_opt_detours();
+    install_radar_detour();
+    install_radar_scan_detour();
 }

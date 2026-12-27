@@ -82,15 +82,42 @@ static void ensure_init(void) {
         cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
         cfg_sym          = env_flag("FA_SYM",          1);
         cfg_trim         = env_flag("FA_TRIM",         1);
-        cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT", 0) : 0;
+        cfg_all_opt      = target_proc ? (env_flag("FA_ALL_OPT", 0) > 0 ? 1 : 0) : 0;
+        cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? 2 : 0) : 0;
         cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
         cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);
         cfg_cb_d1        = env_flag("FA_CB_D1",        16);
         cfg_cb_d2        = env_flag("FA_CB_D2",        10);
         cfg_cb_d3        = env_flag("FA_CB_D3",        4);
+        cfg_en_opt       = target_proc ? env_flag("FA_EN_OPT",       cfg_all_opt ? 1 : 0) : 0;
+        cfg_en_sparse    = target_proc ? env_flag("FA_EN_SPARSE",    cfg_all_opt ? 1 : 0) : 0;
+        cfg_en_sparse_thresh = env_flag("FA_EN_SPARSE_THRESH", 25);
+        cfg_en_window    = target_proc ? env_flag("FA_EN_WINDOW",    cfg_all_opt ? 1 : 0) : 0;
+        cfg_en_window_min = env_flag("FA_EN_WINDOW_MIN", 4096);
+        cfg_eol_opt      = target_proc ? env_flag("FA_EOL_OPT",      cfg_all_opt ? 2 : 0) : 0;
+        {
+            char mbuf[32];
+            DWORD mn = GetEnvironmentVariableA("FA_EOL_MASK", mbuf, (DWORD)sizeof(mbuf));
+            if (mn > 0 && mn < sizeof(mbuf)) {
+                cfg_eol_mask = (int)strtol(mbuf, NULL, 0);
+            } else {
+                cfg_eol_mask = 0;
+            }
+        }
+        cfg_radar_opt    = target_proc ? env_flag("FA_RADAR_OPT",    cfg_all_opt ? 1 : 0) : 0;
+        cfg_radar_scan   = target_proc ? env_flag("FA_RADAR_SCAN",   cfg_all_opt ? 4 : 0) : 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
 
         if (cfg_cb_opt < 0 || cfg_cb_opt > 3) cfg_cb_opt = 0;
+        if (cfg_en_opt < 0 || cfg_en_opt > 3) cfg_en_opt = 0;
+        if (cfg_en_sparse < 0 || cfg_en_sparse > 3) cfg_en_sparse = 0;
+        if (cfg_en_sparse_thresh < 1) cfg_en_sparse_thresh = 1;
+        if (cfg_en_sparse_thresh > 100) cfg_en_sparse_thresh = 100;
+        if (cfg_en_window < 0 || cfg_en_window > 5) cfg_en_window = 0;
+        if (cfg_en_window_min < 1) cfg_en_window_min = 1;
+        if (cfg_eol_opt < 0 || cfg_eol_opt > 3) cfg_eol_opt = 0;
+        if (cfg_radar_opt < 0 || cfg_radar_opt > 3) cfg_radar_opt = 0;
+        if (cfg_radar_scan < 0 || cfg_radar_scan > 5) cfg_radar_scan = 0;
         if (cfg_cb_batch < 8) cfg_cb_batch = 8;
         if (cfg_cb_batch > 128) cfg_cb_batch = 128;
         if (cfg_cb_d1 < 0) cfg_cb_d1 = 0;
@@ -268,6 +295,7 @@ static void on_exit_stats(int is_process_exit) {
     if (!is_process_exit && (uintptr_t)tls_wtls_ptr > 1ULL) {
         wtls_flush_thread(tls_wtls_ptr);
     }
+    fa_en_window_shutdown(is_process_exit);
     if (!cfg_stats) return;
 
     uint64_t h1g = fa_atomic_load_u64(&pool_huge_1g_bytes);
@@ -312,6 +340,26 @@ static void on_exit_stats(int is_process_exit) {
     } else if (cfg_cb_opt) {
         n = snprintf(buf, sizeof(buf), "[FA-WIN] cbm:off\n");
         write_stderr_sn(buf, sizeof(buf), n);
+    }
+    n = snprintf(buf, sizeof(buf),
+        "[FA-WIN] opts: all=%d en=%d(on=%d) ensp=%d(on=%d,th=%d) enw=%d(on=%d,min=%d) "
+        "eol=%d(n=%d) radar=%d(on=%d) rscan=%d(on=%d)\n",
+        cfg_all_opt, cfg_en_opt, en_detour_active,
+        cfg_en_sparse, en_sparse_active, cfg_en_sparse_thresh,
+        cfg_en_window, en_window_par_active, cfg_en_window_min,
+        cfg_eol_opt, eol_opt_count,
+        cfg_radar_opt, radar_opt_active,
+        cfg_radar_scan, radar_scan_active);
+    write_stderr_sn(buf, sizeof(buf), n);
+    if (cfg_stats >= 2) {
+        fa_en_sparse_format_stats(buf, sizeof(buf));
+        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        fa_en_window_format_stats(buf, sizeof(buf));
+        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        fa_radar_format_stats(buf, sizeof(buf));
+        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        fa_radar_scan_format_stats(buf, sizeof(buf));
+        if (buf[0]) write_stderr_raw(buf, strlen(buf));
     }
 
     int max_show = (cfg_stats >= 2) ? 128 : 25;

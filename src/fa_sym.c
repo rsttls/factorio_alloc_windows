@@ -38,6 +38,21 @@ static uint32_t exe_function_size(uintptr_t fn) {
     return rf->EndAddress - rf->BeginAddress;
 }
 
+// Full contiguous size of a function that MSVC split into multiple chained .pdata entries
+static uint32_t exe_full_function_size(uintptr_t fn) {
+    const RUNTIME_FUNCTION *rf = exe_entry_at(fn);
+    if (!rf || exe_base + rf->BeginAddress != fn || exe_function_at(fn) != rf) return 0;
+    uint32_t end_rva = rf->EndAddress;
+    const RUNTIME_FUNCTION *cur = rf + 1;
+    const RUNTIME_FUNCTION *lim = exe_funcs + exe_func_count;
+    while (cur < lim && cur->BeginAddress == end_rva) {
+        if (exe_function_at(exe_base + cur->BeginAddress) != rf) break;
+        end_rva = cur->EndAddress;
+        cur++;
+    }
+    return end_rva - rf->BeginAddress;
+}
+
 static uint16_t func_arena_find(uint64_t fkey) {
     uint32_t idx = (uint32_t)(hash64(fkey) & (FUNC_ARENA_SIZE - 1U));
     for (uint32_t pr = 0; pr < 256U; pr++) {

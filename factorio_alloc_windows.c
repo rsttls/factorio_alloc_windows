@@ -74,6 +74,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <float.h>
+#include <immintrin.h>
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -115,6 +117,10 @@
 #include "src/fa_pool.c"
 #include "src/fa_factorio.c"
 #include "src/fa_cb.c"
+#include "src/fa_en.c"
+#include "src/fa_eol.c"
+#include "src/fa_radar.c"
+#include "src/fa_radar_scan.c"
 #include "src/fa_alloc.c"
 #include "src/fa_hooks.c"
 #include "src/fa_dll.c"
