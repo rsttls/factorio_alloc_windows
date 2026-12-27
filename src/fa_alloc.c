@@ -295,7 +295,7 @@ static void on_exit_stats(int is_process_exit) {
     if (!is_process_exit && (uintptr_t)tls_wtls_ptr > 1ULL) {
         wtls_flush_thread(tls_wtls_ptr);
     }
-    fa_en_window_shutdown(is_process_exit);
+    if (!is_process_exit) en_sp_thread_detach();
     if (!cfg_stats) return;
 
     uint64_t h1g = fa_atomic_load_u64(&pool_huge_1g_bytes);

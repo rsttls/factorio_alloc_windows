@@ -94,7 +94,98 @@ static int test_energy(void) {
     return 0;
 }
 
-FA_EXPORT int __cdecl fa_test_opts(void) {
-    if (fa_has_avx2()) return test_energy();
+typedef struct {
+    void *next;
+    void **groups, **end;
+} TestSub;
+typedef struct { void *next, *subs; } TestNet;
+typedef struct { void *nets; uint8_t busy; } TestMgr;
+
+static int manager_error;
+static void __cdecl test_manager(void *mgr, uint32_t tick) {
+    TestNet *net = ((TestMgr *)mgr)->nets;
+    TestSub *sub = net->subs;
+    for (unsigned i = 0; i < 4; i++) {
+        TestGroup *g = *sub->groups;
+        double expected = (double)(i + 1) * 4;
+        if (fa_esg_gd_sp_pf(g) != expected || g->total != expected) manager_error = __LINE__;
+        sub = sub->next;
+    }
+    if (tick && tls_en_sp_ctx->win_cur_mgr) manager_error = __LINE__;
+}
+
+static DWORD WINAPI test_ctx_thread(void *arg) {
+    EnSparseCtx *ctx = en_sp_get_ctx();
+    if (!ctx) return 1;
+    *(void **)arg = ctx->log_buf;
     return 0;
+}
+
+static int test_workers(void) {
+    void *mapping = NULL;
+    HANDLE thread = CreateThread(NULL, 0, test_ctx_thread, &mapping, 0, NULL);
+    OPT_CHECK(thread && WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    MEMORY_BASIC_INFORMATION mbi;
+    OPT_CHECK(mapping && VirtualQuery(mapping, &mbi, sizeof(mbi)) && mbi.State == MEM_FREE);
+
+    TestSource src[4][4] = {0};
+    TestGroup g[4] = {0};
+    TestSub sub[4] = {0};
+    void *groups[4], *subs[4];
+    TestNet net = {0};
+    TestMgr mgr = {0};
+    mgr.nets = &net;
+    net.next = &mgr.nets;
+    net.subs = sub;
+    for (int i = 0; i < 4; i++) {
+        groups[i] = &g[i];
+        subs[i] = &sub[i];
+        sub[i].next = i == 3 ? (void *)&net.subs : (void *)&sub[i+1];
+        sub[i].groups = groups + i;
+        sub[i].end = groups + i + 1;
+        g[i].subs = subs + i;
+        g[i].subs_end = subs + i + 1;
+        g[i].beg = src[i];
+        g[i].end = src[i] + 4;
+        g[i].limit = DBL_MAX;
+        for (int j = 0; j < 4; j++) src[i][j].capacity = i + 1;
+    }
+    fa_en.mgr_busy_off = offsetof(TestMgr, busy);
+    fa_en.net_subs_off = offsetof(TestNet, subs);
+    fa_en.sub_grps_beg_off = offsetof(TestSub, groups);
+    fa_en.sub_grps_end_off = offsetof(TestSub, end);
+    fa_en.grp_subs_beg_off = offsetof(TestGroup, subs);
+    fa_en.grp_subs_end_off = offsetof(TestGroup, subs_end);
+    fa_en.grp_prio_off = offsetof(TestGroup, priority);
+    fa_en.prio_gd_mask = 1;
+    fa_en.win_valid = en_window_par_active = 1;
+    cfg_en_window_min = 1;
+    en_orig_enm_upd = test_manager;
+
+    for (int mode = 1; mode <= 5; mode++) {
+        cfg_en_window = mode;
+        uint64_t before = par_stat_dispatches;
+        uint64_t checked = par_stat_checked;
+        en_win_owned = 1;
+        fa_enm_update_wrap(&mgr, 1);
+        OPT_CHECK(!manager_error && !en_win_pool && en_win_owned);
+        en_win_owned = 0;
+        for (int i = 0; i < 20; i++) fa_enm_update_wrap(&mgr, 0);
+        OPT_CHECK(!manager_error && !en_win_owned && !par_stat_desync && !par_stat_mismatch);
+        OPT_CHECK(par_stat_dispatches == before + (mode == 2 ? 0 : 20));
+        if (mode == 2 || mode == 3) OPT_CHECK(par_stat_checked == checked + 80);
+        OPT_CHECK(en_win_pool && en_win_pool->n_helpers == (mode == 2 ? 0 : en_win_mode_helpers(mode)));
+        fa_en_window_shutdown();
+        OPT_CHECK(!en_win_pool);
+    }
+    return 0;
+}
+
+FA_EXPORT int __cdecl fa_test_opts(void) {
+    if (!fa_has_avx2()) return 0;
+    int err = test_energy();
+    if (!err) err = test_workers();
+    en_sp_thread_detach();
+    return err;
 }

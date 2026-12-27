@@ -118,6 +118,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             }
             break;
         case DLL_THREAD_DETACH:
+            en_sp_thread_detach();
             if ((uintptr_t)tls_wtls_ptr > 1ULL) {
                 wtls_flush_thread(tls_wtls_ptr);
             } else {

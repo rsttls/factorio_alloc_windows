@@ -62,7 +62,7 @@ FA_INLINE int fa_lock(volatile int32_t *lk) {
         FA_PAUSE();
     }
     DWORD saved_err = GetLastError();
-    if (pRtlWaitOnAddress) {
+    if (pRtlWaitOnAddress && pRtlWakeAddressSingle) {
         int32_t two = 2;
         while (fa_atomic_xchg_i32(lk, 2) != 0) {
             pRtlWaitOnAddress(lk, &two, sizeof(int32_t), NULL);
@@ -711,7 +711,7 @@ static void patch_iat_entry(void **slot, void *replacement, void **save_orig);
 static void install_en_detours(void);
 static void fa_en_sparse_format_stats(char *buf, size_t cap);
 static void fa_en_window_format_stats(char *buf, size_t cap);
-static void fa_en_window_shutdown(int is_process_exit);
+static void fa_en_window_shutdown(void);
 static void install_eol_opt_detours(void);
 static void install_radar_detour(void);
 static void fa_radar_format_stats(char *buf, size_t cap);
