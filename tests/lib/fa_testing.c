@@ -108,3 +108,4 @@ FA_EXPORT uint32_t __cdecl fa_test_check_heap(void) {
 }
 
 #include "fa_test_cb.c"
+#include "fa_test_opts.c"

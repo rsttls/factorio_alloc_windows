@@ -10,6 +10,18 @@
 // - Uses zero hardcoded VAs or offsets (discovered via RTTI + machine decode).
 // ============================================================================
 
+// Factorio rounds the multiply before the add under partial power. GCC can
+// otherwise fuse even explicit intrinsics with -O3 -march=native.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#elif defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+#endif
+
 typedef double (__cdecl *en_getdemand_fn)(void *);
 typedef void   (__cdecl *en_usedemand_fn)(void *, double, void *);
 typedef void   (__cdecl *en_enm_upd_fn)(void *, uint32_t);
@@ -70,8 +82,8 @@ double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
     const int is_dbl_max = fa_en_is_dbl_max(limit);
 
     if (is_dbl_max) {
-        while (p + 192 <= end) {
-            if (do_pf) {
+        while (p < end && end - p >= 192) {
+            if (do_pf && end - p > 896) {
                 _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
                 _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
             }
@@ -117,8 +129,8 @@ double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
             p += 48;
         }
     } else {
-        while (p + 192 <= end) {
-            if (do_pf) {
+        while (p < end && end - p >= 192) {
+            if (do_pf && end - p > 896) {
                 _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
                 _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
             }
@@ -202,6 +214,15 @@ void fa_esg_ud_condstore_4(uint8_t *p, uint32_t buf_off, __m256d vold, __m256d v
     fa_esg_ud_store_if_changed(p + 144, buf_off, ob[3], nb[3]);
 }
 
+static inline void en_record_usage(uint8_t *g, double factor, void *stats) {
+    double *total = (double *)(g + fa_en.demand_total_off);
+    float used = (float)(factor * *total);
+    en_flatmap_sub_fn add_fn = (en_flatmap_sub_fn)fa_en.stats_add_fn;
+    float *slot = add_fn(stats, g + fa_en.stats_id_off);
+    *slot = used + *slot;
+    *total = -1.0;
+}
+
 FA_AVX2_INLINE
 void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip_eq, int do_pf) {
     uint8_t *g = (uint8_t *)g_ptr;
@@ -211,7 +232,6 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
     const uint32_t lim_off = fa_en.limit_off;
     const uint32_t sb_off  = fa_en.sources_beg_off;
     const uint32_t se_off  = fa_en.sources_end_off;
-    const uint32_t dt_off  = fa_en.demand_total_off;
     const uint32_t buf_off = fa_en.src_buf_off;
 
     if (factor <= 1e-9) return;
@@ -222,6 +242,11 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
 
     double drain = (*(g + da_off) != 0) ? 0.0 : *(const double *)(g + dr_off);
     double limit = *(const double *)(g + lim_off);
+    if (limit == 0.0) {
+        // Native skips both the buffer update and drainApplied for either zero.
+        en_record_usage(g, factor, stats_ptr);
+        return;
+    }
     uint8_t *p   = *(uint8_t **)(g + sb_off);
     uint8_t *end = *(uint8_t **)(g + se_off);
 
@@ -239,8 +264,8 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
                 p += 48;
             }
         } else {
-            while (p + 192 <= end) {
-                if (do_pf) {
+            while (p < end && end - p >= 192) {
+                if (do_pf && end - p > 896) {
                     _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
                     _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
                 }
@@ -264,8 +289,8 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
         }
     } else if (!is_dbl_max && is_fac_one) {
         // MSVC: t1=b-drain; t2=max(0,t1); t3=t2+limit; new=min(bsz,t3)
-        while (p + 192 <= end) {
-            if (do_pf) {
+        while (p < end && end - p >= 192) {
+            if (do_pf && end - p > 896) {
                 _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
                 _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
             }
@@ -306,8 +331,8 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
         }
     } else if (is_dbl_max) {
         // MSVC: t1=b-drain; t2=max(0,t1); t3=bsz-t2; t4=t3*factor; t5=t4+t2; new=min(bsz,t5)
-        while (p + 192 <= end) {
-            if (do_pf) {
+        while (p < end && end - p >= 192) {
+            if (do_pf && end - p > 896) {
                 _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
                 _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
             }
@@ -352,8 +377,8 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
         }
     } else {
         // MSVC: t1=b-drain; t2=max(0,t1); t3=min(limit,bsz-t2); t4=t3*factor; t5=t4+t2; new=min(bsz,t5)
-        while (p + 192 <= end) {
-            if (do_pf) {
+        while (p < end && end - p >= 192) {
+            if (do_pf && end - p > 896) {
                 _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
                 _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
             }
@@ -399,11 +424,7 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
     }
 
     *(g + da_off) = 1;
-    double used = *(const double *)(g + dt_off) * factor;
-    en_flatmap_sub_fn add_fn = (en_flatmap_sub_fn)fa_en.stats_add_fn;
-    float *slot = add_fn(stats_ptr, g + fa_en.stats_id_off);
-    *slot = (float)used + *slot;
-    *(double *)(g + dt_off) = -1.0;
+    en_record_usage(g, factor, stats_ptr);
 }
 
 FA_AVX2_FN static double __cdecl fa_esg_gd_m1(void *g) { return fa_esg_getdemand_impl(g, 0, 1); }
@@ -438,8 +459,6 @@ typedef struct {
     uint32_t nchanged;
     uint8_t  is_dbl_max;
     uint8_t  too_dense;
-    uint8_t  from_worker;
-    uint8_t  pad;
 } EnSparseSlot;
 
 typedef struct {
@@ -470,6 +489,8 @@ static FA_TLS EnSparseCtx *tls_en_sp_ctx;
   #define tls_en_sp_ctx FA_TLS_GET(tls_en_sp_ctx)
 #endif
 
+static uint64_t en_sp_stat_checked;
+static uint64_t en_sp_stat_mismatch;
 static uint64_t en_sp_stat_replay_groups;
 static uint64_t en_sp_stat_replay_blocks;
 static uint64_t en_sp_stat_replay_ch_blocks;
@@ -516,6 +537,7 @@ static EnSparseCtx *en_sp_get_ctx(void) {
 }
 
 static int en_sp_ensure_log(EnSparseCtx *ctx, uint32_t need) {
+    if (ctx->log_len > EN_SP_MAX_LOG_CAP || need > EN_SP_MAX_LOG_CAP - ctx->log_len) return 0;
     if (ctx->log_len + need <= ctx->log_cap) return 1;
     uint32_t ncap = ctx->log_cap;
     while (ncap < ctx->log_len + need) {
@@ -532,8 +554,14 @@ static int en_sp_ensure_log(EnSparseCtx *ctx, uint32_t need) {
     return 1;
 }
 
+static void en_sp_invalidate(EnSparseCtx *ctx, const void *g);
+
 static void en_sp_insert(EnSparseCtx *ctx, const EnSparseSlot *ent) {
-    if (ctx->table_used >= EN_SP_TABLE_MAX_USE) return;
+    if (ctx->table_used >= EN_SP_TABLE_MAX_USE) {
+        // A second getDemand must never leave the old change list live.
+        en_sp_invalidate(ctx, ent->g);
+        return;
+    }
     uint32_t idx = en_sp_hash(ent->g) & EN_SP_TABLE_MASK;
     uint32_t first_tomb = EN_SP_TABLE_SIZE;
     for (uint32_t p = 0; p < 64U; p++) {
@@ -659,15 +687,17 @@ static void fa_esg_gd_scan_pure(const EnWinDesc *d, uint32_t *log_dst,
     const __m256d vdrain = _mm256_set1_pd(drain);
     const __m256d vzero  = _mm256_setzero_pd();
     const __m256d vlimit = _mm256_set1_pd(limit);
-    const uint32_t max_ch = (uint32_t)(((uint64_t)d->nblocks * (uint64_t)cfg_en_sparse_thresh) / 100ULL);
+    const uint32_t max_ch = cfg_en_sparse == 2 ? d->nblocks : (uint32_t)(((uint64_t)d->nblocks * (uint64_t)cfg_en_sparse_thresh) / 100ULL);
     int log_ok = want_log && (log_dst != NULL);
     uint32_t nch = 0U, bidx = 0U;
     double sum = 0.0;
 
     if (d->is_dbl_max) {
-        while (p + 192 <= end) {
-            _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
-            _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
+        while (p < end && end - p >= 192) {
+            if (cfg_en_sparse != 3 && end - p > 896) {
+                _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
+                _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
+            }
             __m128d p0 = _mm_loadu_pd((const double *)(p + buf_off));
             __m128d p1 = _mm_loadu_pd((const double *)(p + 48 + buf_off));
             __m128d p2 = _mm_loadu_pd((const double *)(p + 96 + buf_off));
@@ -685,8 +715,8 @@ static void fa_esg_gd_scan_pure(const EnWinDesc *d, uint32_t *log_dst,
                 sum = (((sum + dd[0]) + dd[1]) + dd[2]) + dd[3];
             }
             if (log_ok) {
-                __m256d vcmp = _mm256_cmp_pd(vbuf, vbsz, _CMP_NEQ_OQ);
-                uint32_t m = (uint32_t)_mm256_movemask_pd(vcmp);
+                __m256i eq = _mm256_cmpeq_epi64(_mm256_castpd_si256(vbuf), _mm256_castpd_si256(vbsz));
+                uint32_t m = 15U ^ (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(eq));
                 if (m != 0U) {
                     if (nch >= max_ch) { log_ok = 0; }
                     else { log_dst[nch++] = (bidx << 4) | m; }
@@ -704,9 +734,11 @@ static void fa_esg_gd_scan_pure(const EnWinDesc *d, uint32_t *log_dst,
             p += 48;
         }
     } else {
-        while (p + 192 <= end) {
-            _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
-            _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
+        while (p < end && end - p >= 192) {
+            if (cfg_en_sparse != 3 && end - p > 896) {
+                _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
+                _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
+            }
             __m128d p0 = _mm_loadu_pd((const double *)(p + buf_off));
             __m128d p1 = _mm_loadu_pd((const double *)(p + 48 + buf_off));
             __m128d p2 = _mm_loadu_pd((const double *)(p + 96 + buf_off));
@@ -725,8 +757,8 @@ static void fa_esg_gd_scan_pure(const EnWinDesc *d, uint32_t *log_dst,
             }
             if (log_ok) {
                 __m256d vnew = _mm256_min_pd(vbsz, _mm256_add_pd(vt2, vlimit));
-                __m256d vcmp = _mm256_cmp_pd(vbuf, vnew, _CMP_NEQ_OQ);
-                uint32_t m = (uint32_t)_mm256_movemask_pd(vcmp);
+                __m256i eq = _mm256_cmpeq_epi64(_mm256_castpd_si256(vbuf), _mm256_castpd_si256(vnew));
+                uint32_t m = 15U ^ (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(eq));
                 if (m != 0U) {
                     if (nch >= max_ch) { log_ok = 0; }
                     else { log_dst[nch++] = (bidx << 4) | m; }
@@ -869,11 +901,12 @@ static int en_win_fill_desc(void *g_ptr, EnWinDesc *out) {
     if (*(g + fa_en.var_buf_off) != 0) return 0;
     uint8_t *beg = *(uint8_t **)(g + fa_en.sources_beg_off);
     uint8_t *end = *(uint8_t **)(g + fa_en.sources_end_off);
-    if (end < beg) return 0;
-    uint32_t nsrc = (uint32_t)((size_t)(end - beg) / 48U);
-    if (nsrc == 0U) return 0;
+    uintptr_t span = (uintptr_t)end - (uintptr_t)beg;
+    if (!beg || span % 48U || span < 48U || span / 192U >= (1U << 28)) return 0;
+    uint32_t nsrc = (uint32_t)(span / 48U);
     double drain = (*(g + fa_en.drain_applied_off) != 0) ? 0.0 : *(const double *)(g + fa_en.drain_off);
     double limit = *(const double *)(g + fa_en.limit_off);
+    if (limit == 0.0) return 0;
     out->g          = g_ptr;
     out->beg        = beg;
     out->end        = end;
@@ -897,39 +930,45 @@ static int en_win_sub_should_visit(const uint8_t *g, const uint8_t *sub_obj, con
     return 0;
 }
 
+static void en_cache_result(EnSparseCtx *ctx, const EnWinDesc *desc, const EnWinRes *res,
+                            const uint32_t *log) {
+    EnSparseSlot ent;
+    memset(&ent, 0, sizeof(ent));
+    ent.g          = desc->g;
+    ent.beg        = desc->beg;
+    ent.end        = desc->end;
+    ent.drain_bits = desc->drain_bits;
+    ent.limit_bits = desc->limit_bits;
+    ent.nblocks    = desc->nblocks;
+    ent.is_dbl_max = desc->is_dbl_max;
+    ent.too_dense  = res->too_dense;
+    if (!ent.too_dense && res->nchanged) {
+        if (!log || !en_sp_ensure_log(ctx, res->nchanged)) {
+            en_sp_invalidate(ctx, desc->g);
+            return;
+        }
+        uint32_t *dst = ctx->log_buf + ctx->log_len;
+        if (dst != log) memcpy(dst, log, (size_t)res->nchanged * sizeof(uint32_t));
+        ent.log_off = ctx->log_len;
+        ent.nchanged = res->nchanged;
+        ctx->log_len += res->nchanged;
+    }
+    en_sp_insert(ctx, &ent);
+}
+
 static int en_win_commit_item(EnSparseCtx *ctx, EnWinPool *p, uint32_t idx, double *out_sum) {
     const EnWinDesc *desc = &p->descs[idx];
-    const EnWinRes  *res  = &p->results[idx];
+    const EnWinRes *res = &p->results[idx];
     uint8_t *g = (uint8_t *)desc->g;
-    if (*(uint8_t **)(g + fa_en.sources_beg_off) != desc->beg ||
-        *(uint8_t **)(g + fa_en.sources_end_off) != desc->end) {
-        return 0;
-    }
+    EnWinDesc now;
+    if (!en_win_fill_desc(g, &now) || now.beg != desc->beg || now.end != desc->end ||
+        now.drain_bits != desc->drain_bits || now.limit_bits != desc->limit_bits) return 0;
+
     *(double *)(g + fa_en.demand_total_off) = res->sum;
     *out_sum = res->sum;
-    if (ctx && ctx->depth == 1 && cfg_en_sparse > 0) {
-        EnSparseSlot ent;
-        memset(&ent, 0, sizeof(ent));
-        ent.g           = desc->g;
-        ent.beg         = desc->beg;
-        ent.end         = desc->end;
-        ent.drain_bits  = desc->drain_bits;
-        ent.limit_bits  = desc->limit_bits;
-        ent.nblocks     = desc->nblocks;
-        ent.is_dbl_max  = desc->is_dbl_max;
-        ent.from_worker = res->worker_id;
-        if (!res->too_dense && res->nchanged > 0U && en_sp_ensure_log(ctx, res->nchanged)) {
-            const uint32_t *src = (res->worker_id == 0U)
-                                      ? (p->owner_log_buf + res->log_off)
-                                      : (p->helpers[res->worker_id - 1U].log_buf + res->log_off);
-            memcpy(ctx->log_buf + ctx->log_len, src, (size_t)res->nchanged * sizeof(uint32_t));
-            ent.log_off  = ctx->log_len;
-            ent.nchanged = res->nchanged;
-            ctx->log_len += res->nchanged;
-        } else if (res->too_dense) {
-            ent.too_dense = 1U;
-        }
-        en_sp_insert(ctx, &ent);
+    if (ctx && ctx->depth == 1 && en_sparse_active) {
+        const uint32_t *log = res->worker_id ? p->helpers[res->worker_id - 1U].log_buf : p->owner_log_buf;
+        en_cache_result(ctx, desc, res, log + res->log_off);
     }
     return 1;
 }
@@ -1204,135 +1243,46 @@ double fa_esg_gd_sparse_impl(void *g_ptr, int zero_skip, int do_pf) {
         return fa_esg_getdemand_impl(g_ptr, zero_skip, do_pf);
     }
 
-    const uint32_t buf_off = fa_en.src_buf_off;
-    double drain = (*(g + fa_en.drain_applied_off) != 0) ? 0.0 : *(const double *)(g + fa_en.drain_off);
-    double limit = *(const double *)(g + fa_en.limit_off);
-    uint8_t *beg = *(uint8_t **)(g + fa_en.sources_beg_off);
-    uint8_t *end = *(uint8_t **)(g + fa_en.sources_end_off);
-    uint8_t *p   = beg;
-    double sum   = 0.0;
-
-    const int is_dbl_max = fa_en_is_dbl_max(limit);
-    const uint32_t nsrc = (end > beg) ? (uint32_t)((size_t)(end - beg) / 48U) : 0U;
-    const uint32_t nblocks = nsrc >> 2;
-    const uint32_t max_ch = (uint32_t)(((uint64_t)nblocks * (uint64_t)cfg_en_sparse_thresh) / 100ULL);
-    int log_ok = (nblocks > 0U) && en_sp_ensure_log(ctx, max_ch + 1U);
-    uint32_t log_start = ctx->log_len;
-    uint32_t nch = 0U, bidx = 0U;
-
-    const __m256d vdrain = _mm256_set1_pd(drain);
-    const __m256d vzero  = _mm256_setzero_pd();
-    const __m256d vlimit = _mm256_set1_pd(limit);
-
-    if (is_dbl_max) {
-        while (p + 192 <= end) {
-            if (do_pf) {
-                _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
-                _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
-            }
-            __m128d p0 = _mm_loadu_pd((const double *)(p + buf_off));
-            __m128d p1 = _mm_loadu_pd((const double *)(p + 48 + buf_off));
-            __m128d p2 = _mm_loadu_pd((const double *)(p + 96 + buf_off));
-            __m128d p3 = _mm_loadu_pd((const double *)(p + 144 + buf_off));
-            __m256d a02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(p0), p2, 1);
-            __m256d a13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(p1), p3, 1);
-            __m256d vbuf = _mm256_unpacklo_pd(a02, a13);
-            __m256d vbsz = _mm256_unpackhi_pd(a02, a13);
-            __m256d vt1  = _mm256_sub_pd(vbuf, vdrain);
-            __m256d vt2  = _mm256_max_pd(vzero, vt1);
-            __m256d vd   = _mm256_sub_pd(vbsz, vt2);
-            if (!zero_skip || !_mm256_testz_si256(_mm256_castpd_si256(vd), _mm256_castpd_si256(vd))) {
-                double d[4];
-                _mm256_storeu_pd(d, vd);
-                sum = (((sum + d[0]) + d[1]) + d[2]) + d[3];
-            }
-            if (log_ok) {
-                __m256d vcmp = _mm256_cmp_pd(vbuf, vbsz, _CMP_NEQ_OQ);
-                uint32_t m = (uint32_t)_mm256_movemask_pd(vcmp);
-                if (m != 0U) {
-                    if (nch >= max_ch) { log_ok = 0; }
-                    else { ctx->log_buf[log_start + nch++] = (bidx << 4) | m; }
-                }
-            }
-            p += 192;
-            bidx++;
-        }
-        while (p < end) {
-            double b = *(const double *)(p + buf_off);
-            double s = *(const double *)(p + buf_off + 8);
-            double t1 = b - drain;
-            double t2 = _mm_cvtsd_f64(_mm_max_sd(_mm_setzero_pd(), _mm_set_sd(t1)));
-            sum += (s - t2);
-            p += 48;
-        }
-    } else {
-        while (p + 192 <= end) {
-            if (do_pf) {
-                _mm_prefetch((const char *)(p + 768), _MM_HINT_T0);
-                _mm_prefetch((const char *)(p + 896), _MM_HINT_T0);
-            }
-            __m128d p0 = _mm_loadu_pd((const double *)(p + buf_off));
-            __m128d p1 = _mm_loadu_pd((const double *)(p + 48 + buf_off));
-            __m128d p2 = _mm_loadu_pd((const double *)(p + 96 + buf_off));
-            __m128d p3 = _mm_loadu_pd((const double *)(p + 144 + buf_off));
-            __m256d a02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(p0), p2, 1);
-            __m256d a13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(p1), p3, 1);
-            __m256d vbuf = _mm256_unpacklo_pd(a02, a13);
-            __m256d vbsz = _mm256_unpackhi_pd(a02, a13);
-            __m256d vt1  = _mm256_sub_pd(vbuf, vdrain);
-            __m256d vt2  = _mm256_max_pd(vzero, vt1);
-            __m256d vd   = _mm256_min_pd(_mm256_sub_pd(vbsz, vt2), vlimit);
-            if (!zero_skip || !_mm256_testz_si256(_mm256_castpd_si256(vd), _mm256_castpd_si256(vd))) {
-                double d[4];
-                _mm256_storeu_pd(d, vd);
-                sum = (((sum + d[0]) + d[1]) + d[2]) + d[3];
-            }
-            if (log_ok) {
-                __m256d vnew = _mm256_min_pd(vbsz, _mm256_add_pd(vt2, vlimit));
-                __m256d vcmp = _mm256_cmp_pd(vbuf, vnew, _CMP_NEQ_OQ);
-                uint32_t m = (uint32_t)_mm256_movemask_pd(vcmp);
-                if (m != 0U) {
-                    if (nch >= max_ch) { log_ok = 0; }
-                    else { ctx->log_buf[log_start + nch++] = (bidx << 4) | m; }
-                }
-            }
-            p += 192;
-            bidx++;
-        }
-        while (p < end) {
-            double b = *(const double *)(p + buf_off);
-            double s = *(const double *)(p + buf_off + 8);
-            double t1 = b - drain;
-            double t2 = _mm_cvtsd_f64(_mm_max_sd(_mm_setzero_pd(), _mm_set_sd(t1)));
-            double d  = _mm_cvtsd_f64(_mm_min_sd(_mm_set_sd(s - t2), _mm_set_sd(limit)));
-            sum += d;
-            p += 48;
-        }
+    EnWinDesc desc;
+    if (!en_win_fill_desc(g, &desc) || !desc.nblocks ||
+        ctx->table_used >= EN_SP_TABLE_MAX_USE || !en_sp_ensure_log(ctx, desc.nblocks)) {
+        en_sp_invalidate(ctx, g);
+        return fa_esg_getdemand_impl(g, zero_skip, do_pf);
     }
+    EnWinRes res;
+    uint32_t *log = ctx->log_buf + ctx->log_len;
+    fa_esg_gd_scan_pure(&desc, log, zero_skip, 1, &res);
+    en_cache_result(ctx, &desc, &res, log);
+    *(double *)(g + fa_en.demand_total_off) = res.sum;
+    return res.sum;
+}
 
-    *(double *)(g + fa_en.demand_total_off) = sum;
-    EnSparseSlot ent;
-    memset(&ent, 0, sizeof(ent));
-    ent.g          = g_ptr;
-    ent.beg        = beg;
-    ent.end        = end;
-    ent.nblocks    = nblocks;
-    ent.is_dbl_max = (uint8_t)is_dbl_max;
-    memcpy(&ent.drain_bits, &drain, 8);
-    memcpy(&ent.limit_bits, &limit, 8);
-    if (log_ok) {
-        ent.log_off  = log_start;
-        ent.nchanged = nch;
-        ctx->log_len = log_start + nch;
-    } else {
-        ent.too_dense = 1U;
+// Compare the saved replay log with current buffers. Diagnostic mode always
+// runs the dense update, even when the log was correct.
+FA_AVX2_INLINE
+int en_log_matches(const EnSparseSlot *ent, const uint32_t *log, double drain, double limit) {
+    uint32_t pos = 0;
+    for (uint32_t b = 0; b < ent->nblocks; b++) {
+        unsigned mask = 0;
+        for (unsigned l = 0; l < 4; l++) {
+            const double *v = (const double *)(ent->beg + (size_t)b * 192 + l * 48 + fa_en.src_buf_off);
+            double result = v[1];
+            if (!ent->is_dbl_max) {
+                double base = _mm_cvtsd_f64(_mm_max_sd(_mm_setzero_pd(), _mm_set_sd(v[0] - drain)));
+                result = _mm_cvtsd_f64(_mm_min_sd(_mm_set_sd(v[1]), _mm_set_sd(base + limit)));
+            }
+            if (memcmp(&result, v, sizeof(result))) mask |= 1U << l;
+        }
+        if (mask && (pos >= ent->nchanged || log[pos++] != ((b << 4) | mask))) return 0;
     }
-    en_sp_insert(ctx, &ent);
-    return sum;
+    return pos == ent->nchanged;
 }
 
 FA_AVX2_INLINE
 void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip_eq, int do_pf) {
+    EnSparseCtx *ctx = tls_en_sp_ctx;
+    EnSparseSlot ent;
+    int found = ctx && ctx->depth == 1 && en_sp_take(ctx, g_ptr, &ent);
     if (factor <= 1e-9) return;
     uint8_t *g = (uint8_t *)g_ptr;
     if (*(g + fa_en.var_buf_off) != 0) {
@@ -1340,17 +1290,12 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
         en_orig_usedemand(g_ptr, factor, stats_ptr);
         return;
     }
-    EnSparseCtx *ctx = tls_en_sp_ctx;
-    if (!ctx || ctx->depth != 1 || !fa_en_is_one(factor)) {
-        if (cfg_stats >= 2 && !fa_en_is_one(factor)) {
-            fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_factor_lt1, 1ULL);
-        }
+    if (!fa_en_is_one(factor)) {
+        if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_factor_lt1, 1ULL);
         fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
         return;
     }
-
-    EnSparseSlot ent;
-    if (!en_sp_take(ctx, g_ptr, &ent)) {
+    if (!found) {
         if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_not_found, 1ULL);
         fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
         return;
@@ -1364,7 +1309,7 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
     memcpy(&db, &drain, 8);
     memcpy(&lb, &limit, 8);
 
-    if (beg != ent.beg || end != ent.end || db != ent.drain_bits || lb != ent.limit_bits) {
+    if (limit == 0.0 || beg != ent.beg || end != ent.end || db != ent.drain_bits || lb != ent.limit_bits) {
         if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_param, 1ULL);
         fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
         return;
@@ -1380,6 +1325,13 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
 
     const uint32_t buf_off = fa_en.src_buf_off;
     const uint32_t *log = ctx->log_buf + ent.log_off;
+    if (cfg_en_sparse == 2) {
+        fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_checked, 1);
+        if (!en_log_matches(&ent, log, drain, limit))
+            fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_mismatch, 1);
+        fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
+        return;
+    }
     const uint32_t nch = ent.nchanged;
     for (uint32_t i = 0U; i < nch; i++) {
         if (do_pf && i + 20U < nch) {
@@ -1432,11 +1384,7 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
     }
 
     *(g + fa_en.drain_applied_off) = 1;
-    double used = *(const double *)(g + fa_en.demand_total_off) * factor;
-    en_flatmap_sub_fn add_fn = (en_flatmap_sub_fn)fa_en.stats_add_fn;
-    float *slot = add_fn(stats_ptr, g + fa_en.stats_id_off);
-    *slot = (float)used + *slot;
-    *(double *)(g + fa_en.demand_total_off) = -1.0;
+    en_record_usage(g, factor, stats_ptr);
 }
 
 FA_AVX2_FN static double __cdecl fa_esg_gd_sp_pf(void *g) { return fa_esg_gd_sparse_impl(g, 1, 1); }
@@ -1449,7 +1397,8 @@ static void fa_en_sparse_format_stats(char *buf, size_t cap) {
     if (!en_sparse_active && !en_detour_active) { buf[0] = '\0'; return; }
     snprintf(buf, cap,
              "[FA-WIN] en: gd_blk=%" PRIu64 " gd_zero=%" PRIu64 " ud_blk=%" PRIu64 " ud_skip=%" PRIu64
-             " | sp: rep=%" PRIu64 "(%" PRIu64 "/%" PRIu64 " ch) dense=%" PRIu64 " uncons=%" PRIu64 "\n",
+             " | sp: rep=%" PRIu64 "(%" PRIu64 "/%" PRIu64 " ch) dense=%" PRIu64 " uncons=%" PRIu64
+             " checked=%" PRIu64 " mismatch=%" PRIu64 "\n",
              fa_simd_atomic_load_u64_relaxed(&en_stat_gd_blocks),
              fa_simd_atomic_load_u64_relaxed(&en_stat_gd_zero_blocks),
              fa_simd_atomic_load_u64_relaxed(&en_stat_ud_blocks),
@@ -1458,7 +1407,9 @@ static void fa_en_sparse_format_stats(char *buf, size_t cap) {
              fa_simd_atomic_load_u64_relaxed(&en_sp_stat_replay_ch_blocks),
              fa_simd_atomic_load_u64_relaxed(&en_sp_stat_replay_blocks),
              fa_simd_atomic_load_u64_relaxed(&en_sp_stat_too_dense),
-             fa_simd_atomic_load_u64_relaxed(&en_sp_stat_unconsumed));
+             fa_simd_atomic_load_u64_relaxed(&en_sp_stat_unconsumed),
+             fa_simd_atomic_load_u64_relaxed(&en_sp_stat_checked),
+             fa_simd_atomic_load_u64_relaxed(&en_sp_stat_mismatch));
 }
 
 static void fa_en_window_format_stats(char *buf, size_t cap) {
@@ -1523,3 +1474,11 @@ static void install_en_detours(void) {
         en_detour_active = 1;
     }
 }
+
+#if defined(__clang__)
+#pragma clang fp contract(on)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#elif defined(_MSC_VER)
+#pragma float_control(pop)
+#endif

@@ -80,6 +80,7 @@ suite_quick() {
     run "sym grouping disabled"               300 fa_test.dll $T FA_SYM=0 FA_PC_SHIFT=0 -- sym_grouping 0
     run "decoder_patch"                       300 fa_test.dll $T -- decoder_patch
     run "detours_cb"                          300 fa_test.dll $T -- detours_cb
+    run "optimization regressions"            300 fa_test.dll $T -- opts
     run "process_exit"                        60 fa_test.dll $T -- process_exit
 
     echo "== release builds without test hooks"
