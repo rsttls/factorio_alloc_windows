@@ -51,6 +51,7 @@ static uint32_t exe_full_function_size(uintptr_t fn) {
         end_rva = cur->EndAddress;
         cur++;
     }
+    if (end_rva <= rf->BeginAddress || !exe_text_range(fn, end_rva - rf->BeginAddress)) return 0;
     return end_rva - rf->BeginAddress;
 }
 

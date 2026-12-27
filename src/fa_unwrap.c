@@ -41,13 +41,17 @@ FA_STATIC_ASSERT(offsetof(FA_UNWIND_INFO, UnwindCode) == 4, unwind_info_hdr_4b);
 #define FA_UWOP_PUSH_MACHFRAME  10
 #define FA_UNW_FLAG_CHAININFO   0x04
 
-FA_INLINE int pc_in_exe_text(uintptr_t pc) {
+FA_INLINE int exe_text_range(uintptr_t pc, size_t size) {
     for (int i = 0; i < exe_x_count; i++) {
-        if (pc >= exe_x_start[i] && pc + 3ULL <= exe_x_end[i]) {
+        if (pc >= exe_x_start[i] && pc < exe_x_end[i] && size <= exe_x_end[i] - pc) {
             return 1;
         }
     }
     return 0;
+}
+
+FA_INLINE int pc_in_exe_text(uintptr_t pc) {
+    return exe_text_range(pc, 3);
 }
 
 static int32_t pdata_frame_qwords(uintptr_t pc, uint32_t *out_func_size,

@@ -206,8 +206,37 @@ static int test_patches(void) {
     return 0;
 }
 
+static int test_priority_table(void) {
+    // Synthetic movzx/cmp/ja, image-relative table, add and indirect jump.
+    uint8_t bytes[128] = {
+        0x0f,0xb6,0x41,0x60, 0x83,0xf8,8, 0x0f,0x87,0x40,0,0,0,
+        0x48,0x8d,0x0d,0xec,0xff,0xff,0xff, 0x44,0x8b,0x84,0x81,64,0,0,0,
+        0x4c,0x03,0xc1, 0x41,0xff,0xe0
+    };
+    uintptr_t base = exe_base, start = exe_x_start[0], end = exe_x_end[0];
+    int count = exe_x_count;
+    exe_base = exe_x_start[0] = (uintptr_t)bytes;
+    exe_x_count = 1;
+    exe_x_end[0] = exe_base + sizeof(bytes);
+    uint32_t off, max;
+    OPT_CHECK(fa_priority_table(bytes, sizeof(bytes), 8, &off, &max) == exe_base + 64);
+    OPT_CHECK(off == 0x60 && max == 8);
+    for (size_t n = 0; n < 34; n++) OPT_CHECK(!fa_priority_table(bytes, n, 8, &off, &max));
+    bytes[33] = 0xe1;
+    OPT_CHECK(!fa_priority_table(bytes, sizeof(bytes), 8, &off, &max));
+    bytes[33] = 0xe0;
+    bytes[24] = 96;
+    OPT_CHECK(!fa_priority_table(bytes, sizeof(bytes), 8, &off, &max));
+    exe_x_count = count;
+    exe_base = base;
+    exe_x_start[0] = start;
+    exe_x_end[0] = end;
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_priority_table();
     if (err || !fa_has_avx2()) return err;
     err = test_energy();
     if (!err) err = test_workers();

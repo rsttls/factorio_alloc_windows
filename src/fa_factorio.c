@@ -1638,6 +1638,8 @@ static int fa_decode_win_enm_update(const uint8_t *code, size_t len, uintptr_t b
         !have_gs || !have_parent || !have_gpd || !have_upd) {
         return 0;
     }
+    if (sp_off != np_off || (int32_t)np_off + node_delta < 0 ||
+        ((nets_off | subs_off | sgb_off | gsb_off | sp_off | (uint32_t)node_delta) & 7U)) return 0;
     out->mgr_busy_off     = busy_off;
     out->mgr_nets_off     = nets_off;
     out->net_subs_off     = subs_off;
@@ -1726,6 +1728,13 @@ static int fa_decode_win_esg_gd(const uint8_t *code, size_t len, FaEnInfo *out) 
         !have_sb || !have_se || !have_buf || !have_stride) {
         return 0;
     }
+    // The four-lane kernels load a pair of doubles from each 48-byte record.
+    if (stride != 48 || buf_off > 32 || (buf_off & 7U) || da_off == vb_off) return 0;
+    const uint32_t fields[] = {dr_off, lim_off, dt_off, sb_off, se_off};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if ((fields[i] & 7U) || da_off - fields[i] < 8U || vb_off - fields[i] < 8U) return 0;
+        for (size_t j = 0; j < i; j++) if (fields[i] == fields[j]) return 0;
+    }
     out->drain_applied_off = da_off;
     out->drain_off         = dr_off;
     out->var_buf_off       = vb_off;
@@ -1774,41 +1783,52 @@ static int fa_decode_win_esg_ud(const uint8_t *code, size_t len, uintptr_t base,
     return 1;
 }
 
+// Both priority switches use the PE base in rcx, an unsigned priority in
+// eax, and a table of 32-bit RVAs. Require the complete dispatch sequence.
+static uintptr_t fa_priority_table(const uint8_t *code, size_t len, unsigned reg,
+                                   uint32_t *prio_off, uint32_t *pmax) {
+    int stage = 0;
+    uintptr_t table = 0;
+    for (size_t pos = 0; pos < len && pos < 128;) {
+        X86Insn ins;
+        if (!x86_decode_insn(code + pos, len - pos, &ins) || !ins.len) return 0;
+        pos += ins.len;
+        if (stage == 0 && ins.op_class == 2 && ins.op == 0xb6 && ins.reg == 0 &&
+            ins.mem_base == 1 && ins.disp > 0 && ins.disp < 256) {
+            *prio_off = (uint32_t)ins.disp;
+            stage++;
+        } else if (stage == 1 && ins.op_class == 1 && ins.op == 0x83 && ins.mod == 3 &&
+                   ins.reg == 7 && ins.rm == 0 && ins.imm >= 4 && ins.imm <= 15) {
+            *pmax = (uint32_t)ins.imm;
+            stage++;
+        } else if (stage == 2 && ins.op_class == 2 && ins.op == 0x87 && ins.has_imm) {
+            stage++;
+        } else if (stage == 3 && ins.op_class == 1 && ins.op == 0x8d && ins.is_rip_rel &&
+                   ins.reg == 1 && (ins.rex & 8U) && (uintptr_t)code + pos + ins.disp == exe_base) {
+            stage++;
+        } else if (stage == 4 && ins.op_class == 1 && ins.op == 0x8b && ins.reg == reg &&
+                   !(ins.rex & 8U) && ins.has_sib && ins.sib_base == 1 && ins.sib_index == 0 &&
+                   ins.sib_scale == 4 && ins.disp > 0) {
+            table = exe_base + (uint32_t)ins.disp;
+            if (!exe_text_range(table, (*pmax + 1U) * 4U)) return 0;
+            stage++;
+        } else if (stage == 5) {
+            if (ins.op_class != 1 || ins.op != 0x03 || ins.mod != 3 || !(ins.rex & 8U) ||
+                ins.reg != reg || ins.rm != 1) return 0;
+            stage++;
+        } else if (stage == 6) {
+            return ins.op_class == 1 && ins.op == 0xff && ins.mod == 3 &&
+                   ins.reg == 4 && ins.rm == reg ? table : 0;
+        }
+    }
+    return 0;
+}
+
 static int fa_decode_win_gpd(const uint8_t *code, size_t len, uintptr_t base, FaEnInfo *out) {
     if (!code || len < 0x60U || !out) return 0;
-    int have_prio = 0, have_pmax = 0, have_jt = 0;
     uint32_t prio_off = 0, pmax = 0;
-    uintptr_t jt_addr = 0;
-
-    size_t pos = 0;
-    while (pos < len && pos < 0x80U) {
-        X86Insn ins;
-        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
-        size_t next = pos + ins.len;
-        // movzx eax, BYTE PTR [rcx + prio_off]
-        if (!have_prio && ins.op_class == 2 && ins.op == 0xb6 && ins.mem_base == 1 &&
-            ins.has_disp && ins.disp > 0 && ins.disp < 256) {
-            prio_off = (uint32_t)ins.disp;
-            have_prio = 1;
-        }
-        // cmp eax, 8
-        else if (have_prio && !have_pmax && ins.op_class == 1 && ins.op == 0x83 &&
-                 ins.mod == 3 && ins.reg == 7 && ins.rm == 0 && ins.has_imm &&
-                 ins.imm >= 4 && ins.imm <= 15) {
-            pmax = (uint32_t)ins.imm;
-            have_pmax = 1;
-        }
-        // mov r8d, [rcx + rax*4 + jt_rva]
-        else if (have_pmax && !have_jt && ins.op_class == 1 && ins.op == 0x8b &&
-                 ins.has_sib && ins.sib_scale == 4 && ins.has_disp && ins.disp > 0) {
-            jt_addr = exe_base + (uint32_t)ins.disp;
-            have_jt = 1;
-            break;
-        }
-        pos = next;
-    }
-    if (!have_prio || !have_pmax || !have_jt) return 0;
-    if (jt_addr - exe_base >= exe_image_size) return 0;
+    uintptr_t jt_addr = fa_priority_table(code, len, 8, &prio_off, &pmax);
+    if (!jt_addr) return 0;
 
     uint32_t gd_mask = 0U, nc_mask = 0U;
     uintptr_t gd_addr = 0;
@@ -1818,42 +1838,25 @@ static int fa_decode_win_gpd(const uint8_t *code, size_t len, uintptr_t base, Fa
         if (tgt < base || tgt >= base + len) return 0;
         const uint8_t *tp = (const uint8_t *)tgt;
         // mov rcx, rdi (48 8b cf); call getDemand/getProduction (e8 rel32)
-        if (tp[0] == 0x48 && tp[1] == 0x8b && tp[2] == 0xcf && tp[3] == 0xe8) {
+        if (base + len - tgt >= 8 && tp[0] == 0x48 && tp[1] == 0x8b && tp[2] == 0xcf && tp[3] == 0xe8) {
             int32_t rel = (int32_t)fa_read_u32(tp + 4);
             uintptr_t ct = (uintptr_t)((intptr_t)(tgt + 8U) + (intptr_t)rel);
             if (!pc_in_exe_text(ct)) return 0;
             if (p <= 1U) {
                 if (gd_addr == 0) gd_addr = ct;
-                if (ct == gd_addr) gd_mask |= (1U << p);
-            } else {
+                if (ct != gd_addr) return 0;
+                gd_mask |= (1U << p);
+            } else if (p <= 3U) {
                 // prio 2,3 call getProduction (pure read, no side effects)
                 nc_mask |= (1U << p);
             }
         } else {
-            // Bound this switch case by the next jump-table target in memory
-            uintptr_t case_end = base + len;
-            for (uint32_t p2 = 0; p2 <= pmax; p2++) {
-                uint32_t rva2 = fa_read_u32((const uint8_t *)jt_addr + (size_t)p2 * 4U);
-                uintptr_t t2 = exe_base + rva2;
-                if (t2 > tgt && t2 < case_end) case_end = t2;
-            }
-            int has_call = 0;
-            size_t q = 0;
-            while (tgt + q < case_end) {
-                X86Insn in2;
-                if (!x86_decode_insn(tp + q, case_end - (tgt + q), &in2) || in2.len == 0) break;
-                if ((in2.op_class == 1 && in2.op == 0xe8) ||
-                    (in2.op_class == 1 && in2.op == 0xff && in2.reg == 2)) {
-                    has_call = 1;
-                    break;
-                }
-                if (in2.op_class == 1 && (in2.op == 0xe9 || in2.op == 0xeb || in2.op == 0xc3)) break;
-                q += in2.len;
-            }
-            if (!has_call) nc_mask |= (1U << p);
+            // Higher priorities may call other update functions. End a
+            // speculative window here even if their first block has no call.
+            if (p < 2) return 0;
         }
     }
-    if (!gd_addr || gd_mask == 0U || (gd_mask & nc_mask) != 0U) return 0;
+    if (!gd_addr || gd_mask != 3U) return 0;
     out->gd_addr          = gd_addr;
     out->grp_prio_off     = prio_off;
     out->prio_max         = pmax;
@@ -1865,29 +1868,18 @@ static int fa_decode_win_gpd(const uint8_t *code, size_t len, uintptr_t base, Fa
 
 static int fa_decode_win_upd(const uint8_t *code, size_t len, FaEnInfo *out) {
     if (!code || len < 0x60U || !out) return 0;
-    uintptr_t jt_addr = 0;
-    size_t pos = 0;
-    while (pos < len && pos < 0x60U) {
-        X86Insn ins;
-        if (!x86_decode_insn(code + pos, len - pos, &ins) || ins.len == 0) break;
-        // mov r9d, [rcx + rax*4 + jt_rva]
-        if (ins.op_class == 1 && ins.op == 0x8b && ins.has_sib && ins.sib_scale == 4 &&
-            ins.has_disp && ins.disp > 0) {
-            jt_addr = exe_base + (uint32_t)ins.disp;
-            break;
-        }
-        pos += ins.len;
-    }
-    if (!jt_addr || jt_addr - exe_base >= exe_image_size) return 0;
+    uint32_t prio_off = 0, pmax = 0;
+    uintptr_t jt_addr = fa_priority_table(code, len, 9, &prio_off, &pmax);
+    if (!jt_addr || (out->win_valid && (out->grp_prio_off != prio_off || out->prio_max != pmax))) return 0;
 
     uintptr_t ud_addr = 0;
     for (uint32_t p = 0; p < 2U; p++) {
         uint32_t rva = fa_read_u32((const uint8_t *)jt_addr + (size_t)p * 4U);
         uintptr_t tgt = exe_base + rva;
-        if (tgt < (uintptr_t)code || tgt >= (uintptr_t)code + len) return 0;
+        if (tgt < (uintptr_t)code || tgt > (uintptr_t)code + len - 13U) return 0;
         const uint8_t *tp = (const uint8_t *)tgt;
         // movsd xmm1, [rdx + off]; mov rcx, rbx; call useDemand
-        if (tp[0] == 0xf2 && tp[1] == 0x0f && tp[2] == 0x10 &&
+        if (tp[0] == 0xf2 && tp[1] == 0x0f && tp[2] == 0x10 && tp[3] == 0x4a &&
             tp[5] == 0x48 && tp[6] == 0x8b && tp[7] == 0xcb && tp[8] == 0xe8) {
             int32_t rel = (int32_t)fa_read_u32(tp + 9);
             uintptr_t ct = (uintptr_t)((intptr_t)(tgt + 13U) + (intptr_t)rel);
@@ -2058,7 +2050,7 @@ static int discover_eol(FaEolInfo *out, FaEolSyms *syms) {
 // Radar::scanSector & Util::mortonIndex Discovery (FA_RADAR_OPT / FA_RADAR_SCAN)
 // ============================================================================
 static uint32_t fa_measure_leaf_func_len(uintptr_t fn) {
-    if (!pc_in_exe_text(fn)) return 0;
+    if (!exe_text_range(fn, 256)) return 0;
     const uint8_t *code = (const uint8_t *)fn;
     size_t pos = 0;
     while (pos < 256U) {
@@ -2083,12 +2075,12 @@ static int fa_decode_morton_index(uintptr_t addr, uint32_t len, FaRadarInfo *out
         if (ins.op_class == 1 && ins.op == 0x8d && (ins.rex & 8U) && ins.is_rip_rel && ins.has_disp) {
             table_addr = (uintptr_t)((intptr_t)(addr + next) + (intptr_t)ins.disp);
         } else if (table_addr && ins.op_class == 1 && (ins.op == 0x8b || ins.op == 0x0b) &&
-                   ins.has_sib && ins.sib_scale == 8) {
+                   ins.has_sib && ins.sib_base == 10 && ins.sib_scale == 8) {
             table_loads++;
         }
         pos = next;
     }
-    if (!table_addr || table_loads < 8) return 0;
+    if (!table_addr || table_loads != 8) return 0;
     // Check table bounds only (table lives in BSS and is populated by CRT init after DllMain)
     if (table_addr - exe_base >= exe_image_size ||
         exe_image_size - (table_addr - exe_base) < 256U * 8U) {
