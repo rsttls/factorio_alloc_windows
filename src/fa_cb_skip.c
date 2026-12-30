@@ -206,33 +206,35 @@ static struct {
 static void cb_skip_init_classes_2128(void) {
     static const struct {
         uint8_t  kind;
-        uint32_t vt_rva;
+        uint32_t vt_sa;
+        uint32_t vt_st;
         int32_t  delta;
         uint16_t obj_size;
     } tbl[CB_KIND_COUNT] = {
-        { CB_KIND_INS,   0x203c6c0U, -0x208, 584U },
-        { CB_KIND_DEC,   0x223a210U, -0x18,  856U },
-        { CB_KIND_ARI,   0x21bafa8U, -0x18,  800U },
-        { CB_KIND_ASM,   0x220af28U, -0x208, 672U },
-        { CB_KIND_AGT,   0x224c2a8U, -0x208, 624U },
-        { CB_KIND_BELT,  0x204e608U, -0x208, 584U },
-        { CB_KIND_FUR,   0x21e2360U, -0x208, 616U },
-        { CB_KIND_AC,    0x22544c0U, -0x208, 592U },
-        { CB_KIND_LAMP,  0x213c3f8U, -0x208, 592U },
-        { CB_KIND_DRILL, 0x225e158U, -0x208, 576U },
-        { CB_KIND_DISP,  0x206c2f8U, -0x168, 408U },
-        { CB_KIND_LOGI,  0x2051298U, -0x178, 432U },
+        { CB_KIND_INS,   0x203c6c0U, 0x2036d20U, -0x208, 584U },
+        { CB_KIND_DEC,   0x223a210U, 0x223cdb8U, -0x18,  856U },
+        { CB_KIND_ARI,   0x21bafa8U, 0x21be6d0U, -0x18,  800U },
+        { CB_KIND_ASM,   0x220af28U, 0x220dd48U, -0x208, 672U },
+        { CB_KIND_AGT,   0x224c2a8U, 0x224ecf0U, -0x208, 624U },
+        { CB_KIND_BELT,  0x204e608U, 0x2048f98U, -0x208, 584U },
+        { CB_KIND_FUR,   0x21e2360U, 0x21e5880U, -0x208, 616U },
+        { CB_KIND_AC,    0x22544c0U, 0x2256868U, -0x208, 592U },
+        { CB_KIND_LAMP,  0x213c3f8U, 0x213c698U, -0x208, 592U },
+        { CB_KIND_DRILL, 0x225e158U, 0x2260b80U, -0x208, 576U },
+        { CB_KIND_DISP,  0x206c2f8U, 0x2066af0U, -0x168, 408U },
+        { CB_KIND_LOGI,  0x2051298U, 0x204b998U, -0x178, 432U },
     };
+    int steam = (fa_2128 == FA_2128_STEAM);
     memset(&fa_cb_skip, 0, sizeof(fa_cb_skip));
     for (int i = 0; i < CB_KIND_COUNT; i++) {
         FaCbSkipClassInfo *ci = &fa_cb_skip.classes[tbl[i].kind];
-        ci->sec_vtable = exe_base + tbl[i].vt_rva;
+        ci->sec_vtable = exe_base + (steam ? tbl[i].vt_st : tbl[i].vt_sa);
         ci->delta      = tbl[i].delta;
         ci->obj_size   = tbl[i].obj_size;
         ci->valid      = 1U;
     }
-    fa_cb_skip.elec_es_vtable = exe_base + 0x218ea38U;
-    fa_cb_skip.void_es_vtable = exe_base + 0x21b7ce8U;
+    fa_cb_skip.elec_es_vtable = exe_base + (steam ? 0x218f5d8U : 0x218ea38U);
+    fa_cb_skip.void_es_vtable = exe_base + (steam ? 0x21bb348U : 0x21b7ce8U);
     fa_cb_skip.es_valid       = 1;
 }
 
@@ -1340,13 +1342,24 @@ static size_t cb_skip_emit_inval_stub(uintptr_t addr, size_t func_len,
     return pos;
 }
 
+static uint32_t cb_skip_inval_rva_2128(uint32_t sa_rva) {
+    if (fa_2128 != FA_2128_STEAM) return sa_rva;
+    if (sa_rva >= 0x0260000U && sa_rva < 0x0277000U) return sa_rva - 0x55e0U;
+    if (sa_rva >= 0x0277000U && sa_rva < 0x02b0000U) return sa_rva - 0x5580U;
+    if (sa_rva >= 0x0f80000U && sa_rva < 0x0fa0000U) return sa_rva - 0x6190U;
+    if (sa_rva >= 0x1180000U && sa_rva < 0x1190000U) return sa_rva - 0x22c0U;
+    return 0U;
+}
+
 static void install_cb_skip_detours(void) {
     if (!fa_2128 || cfg_cb_skip <= 0 || !cb_detour_active || cb_skip_active) return;
 
     cb_skip_init_classes_2128();
+    uintptr_t cbm_slot_rva = (fa_2128 == FA_2128_STEAM) ? 0x2274798U : 0x22722e8U;
+    uintptr_t cbm_prep_rva = (fa_2128 == FA_2128_STEAM) ? 0x265a90U  : 0x26b070U;
     if (!fa_cbm.slot || fa_cbm.vt_idx != 1U ||
-        fa_cbm.slot != (uintptr_t *)(exe_base + 0x22722e8U) ||
-        fa_cbm.slot[-1] != exe_base + 0x26b070U) {
+        fa_cbm.slot != (uintptr_t *)(exe_base + cbm_slot_rva) ||
+        fa_cbm.slot[-1] != exe_base + cbm_prep_rva) {
         fa_cb_skip.fail_step = 1;
         return;
     }
@@ -1369,15 +1382,25 @@ static void install_cb_skip_detours(void) {
 
     for (size_t i = 0; i < nspec && n_patch < max_slots; i++) {
         const FaCbSkipInvalSpec *sp = &fa_cb_skip_inval_specs[i];
+        uint32_t rva = cb_skip_inval_rva_2128(sp->rva);
+        if (!rva) {
+            if (sp->required) {
+                fa_cb_skip.fail_step = (int)(10 + i);
+                VirtualFree(stub_page, 0, MEM_RELEASE);
+                return;
+            }
+            fa_cb_skip.inval_failed++;
+            continue;
+        }
         int dup = 0;
         for (uint32_t j = 0; j < n_seen; j++) {
-            if (seen_rva[j] == sp->rva) { dup = 1; break; }
+            if (seen_rva[j] == rva) { dup = 1; break; }
         }
         if (dup) continue;
-        seen_rva[n_seen++] = sp->rva;
+        seen_rva[n_seen++] = rva;
         fa_cb_skip.inval_count++;
 
-        uintptr_t addr = exe_base + sp->rva;
+        uintptr_t addr = exe_base + rva;
         uint8_t *slot = stub_page + (size_t)n_patch * FA_CB_SKIP_SLOT_SZ;
         intptr_t rel5 = (intptr_t)(uintptr_t)slot - (intptr_t)(addr + 5U);
         int use_rel5 = (rel5 >= INT32_MIN && rel5 <= INT32_MAX);

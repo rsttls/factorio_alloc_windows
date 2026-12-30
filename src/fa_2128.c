@@ -2,16 +2,35 @@
 // the complete, relocation-free .text of the supplied Win64 2.1.28 image
 // before installing any code patches. RVAs below are relative to the ASLR
 // base. The older RTTI/decoder-based features remain independent.
+enum {
+    FA_2128_NONE       = 0,
+    FA_2128_STANDALONE = 1,
+    FA_2128_STEAM      = 2
+};
+
 static int fa_2128;
 
 static int fa_match_2128(void) {
-    if (!exe_func_count || exe_image_size != 0x31e6000 ||
-        !exe_text_range(exe_base + 0x1000, 0x1ff65e4)) return 0;
-    const uint8_t *text = (const uint8_t *)(exe_base + 0x1000);
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < 0x1ff65e4; ++i)
-        hash = (hash ^ text[i]) * UINT64_C(1099511628211);
-    return hash == UINT64_C(0x60597b7bae8afb35);
+    static const struct {
+        int      id;
+        uint32_t image_size;
+        size_t   text_len;
+        uint64_t text_hash;
+    } builds[] = {
+        { FA_2128_STANDALONE, 0x31e6000U, 0x1ff65e4U, UINT64_C(0x60597b7bae8afb35) },
+        { FA_2128_STEAM,      0x31e0000U, 0x1ff0d14U, UINT64_C(0x23afd099cfb27315) },
+    };
+    if (!exe_func_count) return FA_2128_NONE;
+    for (size_t b = 0; b < sizeof(builds) / sizeof(builds[0]); ++b) {
+        if (exe_image_size != builds[b].image_size ||
+            !exe_text_range(exe_base + 0x1000, builds[b].text_len)) continue;
+        const uint8_t *text = (const uint8_t *)(exe_base + 0x1000);
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t i = 0; i < builds[b].text_len; ++i)
+            hash = (hash ^ text[i]) * UINT64_C(1099511628211);
+        if (hash == builds[b].text_hash) return builds[b].id;
+    }
+    return FA_2128_NONE;
 }
 
 // All three sites are inside call-making Win64 frames with aligned RSP,

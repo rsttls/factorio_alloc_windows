@@ -4,6 +4,7 @@
 static int cfg_chart_batch, chart_batch_active;
 static uint64_t chart_submitted, chart_dups, chart_native, chart_drained;
 typedef void (__cdecl *ChartRequest)(uint8_t *, const void *, unsigned);
+static ChartRequest chart_req_fn;
 
 FA_INLINE uint8_t *chart_cell(const uint8_t *grid, uint64_t pos) {
     int32_t x = (int32_t)pos, y = (int32_t)(pos >> 32);
@@ -95,7 +96,7 @@ FA_INLINE int chart_submit_one(uint8_t *chart, const uint8_t *xy, uint8_t **last
 }
 
 static void __cdecl chart_submit_batch(uint8_t *chart, const uint8_t *it) {
-    ChartRequest chart_req = (ChartRequest)(exe_base + 0x256b60);
+    ChartRequest chart_req = chart_req_fn;
     const uint8_t *map = (const uint8_t *)(uintptr_t)fa_read_u64(chart + 0x08);
     uint32_t force_id = chart[0x90];
     uintptr_t fbeg = (uintptr_t)fa_read_u64(map + 0x3e8);
@@ -205,9 +206,12 @@ static void __cdecl chart_drain(uint8_t *chart, const uint8_t *surface, uint8_t 
 
 static void install_chart_batch(void) {
     if (!fa_2128 || !cfg_chart_batch || chart_batch_active || !fa_has_bmi2()) return;
-    uintptr_t loop = exe_base + 0x2559d0;
-    uintptr_t exit_addr = exe_base + 0x255a35;
-    uintptr_t drain = exe_base + 0x255cf0;
+    int steam = (fa_2128 == FA_2128_STEAM);
+    uint32_t req_rva = steam ? 0x251580U : 0x256b60U;
+    uintptr_t loop = exe_base + (steam ? 0x2503f0U : 0x2559d0U);
+    uintptr_t exit_addr = exe_base + (steam ? 0x250455U : 0x255a35U);
+    uintptr_t drain = exe_base + (steam ? 0x250710U : 0x255cf0U);
+    chart_req_fn = (ChartRequest)(exe_base + req_rva);
 
     static const uint8_t expect_loop[18] = {
         0x48,0x8d,0x53,0x1c,             // lea rdx,[rbx+1Ch]

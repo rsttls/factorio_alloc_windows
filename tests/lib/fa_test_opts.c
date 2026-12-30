@@ -411,6 +411,13 @@ static int test_cb_skip(void) {
         b[0x2d8] = 1;
         OPT_CHECK(!cb_skip_classify_item(b + 24, 10, &kind, &rn, &gn, &eptr, &usage, &recent, &last, NULL));
     }
+    fa_2128 = FA_2128_STEAM;
+    cb_skip_init_classes_2128();
+    OPT_CHECK(fa_cb_skip.classes[CB_KIND_INS].sec_vtable == 0x2036d20U);
+    OPT_CHECK(fa_cb_skip.classes[CB_KIND_DEC].sec_vtable == 0x223cdb8U);
+    OPT_CHECK(fa_cb_skip.elec_es_vtable == 0x218f5d8U);
+    OPT_CHECK(fa_cb_skip.void_es_vtable == 0x21bb348U);
+    fa_2128 = FA_2128_NONE;
     return 0;
 }
 

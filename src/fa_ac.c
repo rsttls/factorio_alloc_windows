@@ -41,7 +41,7 @@ static void install_ac_blend(void) {
         0x4c,0x8b,0x84,0x24,0xe8,0,0,0 // r8 = ArmProperties*
     };
     static const uint8_t result[] = {0x49,0x89,0xc6}; // r14 = rax
-    uintptr_t site = exe_base + 0x117d7b3;
+    uintptr_t site = exe_base + (fa_2128 == FA_2128_STEAM ? 0x117b4f3U : 0x117d7b3U);
     uint8_t *stub = fa_inside_bridge(site, 17, args, sizeof(args), (uintptr_t)ac_rows,
                                      result, sizeof(result), 0);
     if (!stub) return;
@@ -154,9 +154,10 @@ static void install_ac_nurbs(void) {
         0xf2,0x0f,0x10,0x7c,0x24,0x28, // xmm7 = point.y
         0x48,0x8d,0x44,0x24,0x30       // rax = &derivative
     };
-    uintptr_t site = exe_base + 0x117d494;
+    uintptr_t site = exe_base + (fa_2128 == FA_2128_STEAM ? 0x117b1d4U : 0x117d494U);
+    uintptr_t skip = exe_base + (fa_2128 == FA_2128_STEAM ? 0x117b257U : 0x117d517U);
     uint8_t *stub = fa_inside_bridge(site, 17, args, sizeof(args), (uintptr_t)ac_interpolate,
-                                     result, sizeof(result), exe_base + 0x117d517);
+                                     result, sizeof(result), skip);
     if (!stub) return;
     if (fa_patch_entry_jmp(site, stub)) ac_nurbs_active = 1;
     else VirtualFree(stub, 0, MEM_RELEASE);

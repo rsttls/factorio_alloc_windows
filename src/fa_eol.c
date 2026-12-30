@@ -209,6 +209,9 @@ static int fa_eol_find_bridges(const FaEolInfo *info, const FaEolSyms *syms,
 // AMAC Prefetch Loops (node_off = 0xb8, Projectile = 0x88; Win64 this = cur - 8)
 // ----------------------------------------------------------------------------
 static int eol_win_active;
+static struct {
+    uintptr_t belt, ugb, split, cont, logi, asmb, furn, silo;
+} eol_win_vts;
 
 // Inserter::update tests flags & 4 and heldStack.count < liveStackSize.
 // NotifiableTargeter and DropTarget both store the Entity* at +8.
@@ -257,18 +260,19 @@ FA_INLINE void eol_second_hop(const uint8_t *e) {
     const uint8_t *t = (const uint8_t *)(uintptr_t)fa_read_u64(e + (is_pickup ? 0x198 : 0x1d0));
     if (!t) return;
     // Primary Targetable vptr, never the secondary UpdatableEntity.
-    uintptr_t vt = (uintptr_t)fa_read_u64(t) - exe_base;
-    if (vt == 0x22a4ed8U || vt == 0x2213c08U || vt == 0x20e1d48U) {
+    uintptr_t vt = (uintptr_t)fa_read_u64(t);
+    if (!vt) return;
+    if (vt == eol_win_vts.belt || vt == eol_win_vts.ugb || vt == eol_win_vts.split) {
         // TransportBelt, UndergroundBelt, Splitter. Connector::line at +16.
         const uint8_t *tl0 = (const uint8_t *)(uintptr_t)fa_read_u64(t + 0xe8);
         const uint8_t *tl1 = (const uint8_t *)(uintptr_t)fa_read_u64(t + 0x110);
         if (tl0) fa_prefetch_t0(tl0 + 0x40);
         if (tl1 && tl1 != tl0) fa_prefetch_t0(tl1 + 0x40);
-    } else if (vt == 0x203e7e0U || vt == 0x21429d8U) {
+    } else if (vt == eol_win_vts.cont || vt == eol_win_vts.logi) {
         // ContainerEntity, LogisticContainer.
         const uint8_t *inv = (const uint8_t *)(uintptr_t)fa_read_u64(t + 0xe8);
         if (inv) fa_prefetch_t0(inv);
-    } else if (vt == 0x21b4128U || vt == 0x2080a80U || vt == 0x22986d8U) {
+    } else if (vt == eol_win_vts.asmb || vt == eol_win_vts.furn || vt == eol_win_vts.silo) {
         // Assembler, furnace and rocket silo result/source inventory.
         const void *data = (const void *)(uintptr_t)fa_read_u64(t + (is_pickup ? 0x178 : 0x150));
         if (data) fa_prefetch_t0(data);
@@ -610,8 +614,20 @@ static void install_eol_opt_detours(void) {
 
     int mask = (cfg_eol_mask > 0) ? cfg_eol_mask : ((cfg_eol_opt == 1) ? 0x3f : 0xff);
     int deep = (cfg_eol_opt >= 3);
+    int steam = (fa_2128 == FA_2128_STEAM);
+    uintptr_t ins_upd_rva = steam ? 0x48f820U : 0x494310U;
     int window = cfg_eol_win == 4 && !deep && (mask & 1) && fa_2128 &&
-                 fa_eol_syms.inserter_upd == exe_base + 0x494310;
+                 fa_eol_syms.inserter_upd == exe_base + ins_upd_rva;
+    if (window) {
+        eol_win_vts.belt  = exe_base + (steam ? 0x22a6fc0U : 0x22a4ed8U);
+        eol_win_vts.ugb   = exe_base + (steam ? 0x22169d0U : 0x2213c08U);
+        eol_win_vts.split = exe_base + (steam ? 0x20e26a8U : 0x20e1d48U);
+        eol_win_vts.cont  = exe_base + (steam ? 0x2038f50U : 0x203e7e0U);
+        eol_win_vts.logi  = exe_base + (steam ? 0x2143300U : 0x21429d8U);
+        eol_win_vts.asmb  = exe_base + (steam ? 0x21b77c8U : 0x21b4128U);
+        eol_win_vts.furn  = exe_base + (steam ? 0x207b430U : 0x2080a80U);
+        eol_win_vts.silo  = exe_base + (steam ? 0x229a5e8U : 0x22986d8U);
+    }
     void *fns_d2[EOL_NUM_BRIDGES] = {
         (void *)(uintptr_t)(window ? fa_eol_inserter_window : fa_eol_inserter_d2),
         (void *)(uintptr_t)fa_eol_assembler_d2,
