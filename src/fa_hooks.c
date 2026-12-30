@@ -390,11 +390,12 @@ static void install_process_hooks(void) {
             if (hm) hook_module_iat(hm, allocs);
         }
     }
-    if (!fa_2128 && (cfg_ac_blend || cfg_eol_win || cfg_cb_skip)) fa_2128 = fa_match_2128();
+    if (!fa_2128 && (cfg_ac_nurbs || cfg_ac_blend || cfg_eol_win || cfg_cb_skip)) fa_2128 = fa_match_2128();
     install_cbm_worker();
     install_en_detours();
     install_eol_opt_detours();
     install_radar_detour();
     install_radar_scan_detour();
+    install_ac_nurbs();
     install_ac_blend();
 }

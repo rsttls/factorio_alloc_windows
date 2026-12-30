@@ -413,12 +413,91 @@ static int test_blend(void) {
     return 0;
 }
 
+// Full reference recurrence, independent of the three-point specialization.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+#else
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+static float test_weight(const float *k, int i, int degree, float t) {
+    float a[3] = {0};
+    if (t < k[i] || t >= k[i+degree+1]) return 0;
+    for (int j = 0; j <= degree; ++j)
+        a[j] = k[i+j] <= t && t < k[i+j+1];
+    for (int d = 1; d <= degree; ++d) {
+        float carry = fabs(a[0]) < 1e-6 ? 0 : a[0] * (t - k[i]) / (k[i+d] - k[i]);
+        for (int j = 0; j <= degree-d; ++j) {
+            double l = k[i+j+1], r = k[i+j+d+1];
+            float q = a[j+1] == 0 ? 0 : (float)(a[j+1] / (r - l));
+            a[j] = (float)(carry + (r - t) * q);
+            carry = (float)((t - l) * q);
+        }
+    }
+    return a[0];
+}
+
+static int test_sample(const AcnInput *in, int n, float t) {
+    const float *k = (const float *)in->knots;
+    const AcnPoint *p = (const AcnPoint *)in->points;
+    AcnPoint pos = {0}, vel = {0};
+    for (int i = 0; i < n; ++i) {
+        float w = test_weight(k, i, 2, t);
+        pos.x += p[i].x * w;
+        pos.y += p[i].y * w;
+    }
+    for (int i = 1; i < n; ++i) {
+        float w = test_weight(k, i, 1, t), factor = 2.f / (k[i+2] - k[i]);
+        vel.x += (p[i].x - p[i-1].x) * factor * w;
+        vel.y += (p[i].y - p[i-1].y) * factor * w;
+    }
+    AcnPoint out[2];
+    OPT_CHECK(ac_interpolate(in, t, out));
+    OPT_CHECK(!memcmp(out, &pos, sizeof(pos)) && !memcmp(out + 1, &vel, sizeof(vel)));
+    return 0;
+}
+#if defined(__clang__)
+#pragma clang fp contract(on)
+#elif defined(_MSC_VER)
+#pragma float_control(pop)
+#else
+#pragma GCC pop_options
+#endif
+
+static int test_spline(void) {
+    AcnPoint p[64], out[2];
+    float knots[67] = {0};
+    AcnInput in = {2, 0, (uintptr_t)p, 0, (uintptr_t)(p + 64), (uintptr_t)knots, 0};
+    uint32_t seed = 7;
+    for (int n = 3; n <= 64; ++n) {
+        in.points_end = (uintptr_t)(p + n);
+        in.knots_end = (uintptr_t)(knots + n + 3);
+        for (int i = 0; i < n; ++i) {
+            seed = 1664525u * seed + 1013904223u;
+            p[i].x = (int32_t)seed / 103.0;
+            p[i].y = (int32_t)(seed ^ 0x12345678) / 13.0;
+            if (i >= 3) knots[i] = (i - 2 + (seed & 255) / 512.f) / (n - 2);
+        }
+        knots[n] = knots[n+1] = knots[n+2] = 1;
+        for (int i = 1; i < 128; ++i) OPT_CHECK(!test_sample(&in, n, i / 128.f));
+        for (int i = 3; i < n; ++i) OPT_CHECK(!test_sample(&in, n, knots[i]));
+    }
+    OPT_CHECK(!ac_interpolate(&in, 0, out) && !ac_interpolate(&in, 1, out));
+    knots[3] = 0;
+    OPT_CHECK(!ac_interpolate(&in, .5f, out));
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();
     if (!err) err = test_cb_skip();
     if (!err) err = test_blend();
+    if (!err) err = test_spline();
     if (!err && fa_has_bmi2()) err = test_radar();
     if (err || !fa_has_avx2()) return err;
     err = test_energy();
