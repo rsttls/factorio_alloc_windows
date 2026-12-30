@@ -540,19 +540,30 @@ static int test_chart_batch(void) {
     chart[36] = surface[36] = 1;
     *(void **)(surface + 0xd0) = map;
     *(uint64_t *)(map + 0x1b0) = 120;
-    for (uint64_t i = 1; i < 24; ++i) OPT_CHECK(chart_submit(chart, i << 32, 1));
-    OPT_CHECK(chart_submit(chart, 0, 0) && chart_submit(chart, 0, 0));
-    OPT_CHECK(q->size == 24 && q->head == 22 && !data[22] && data[0] == (UINT64_C(2) << 32));
-    OPT_CHECK(!chart_submit(chart, UINT64_C(1) << 40, 1));
+    uint8_t *last = NULL;
+    for (uint64_t i = 0; i < 24; ++i) {
+        uint64_t pos = i << 32;
+        OPT_CHECK(chart_submit_one(chart, (const uint8_t *)&pos, &last) == CHART_APPEND);
+    }
+    {
+        uint64_t pos0 = 0;
+        OPT_CHECK(chart_submit_one(chart, (const uint8_t *)&pos0, &last) == CHART_DUPLICATE);
+        OPT_CHECK(q->size == 24 && q->head == 23 && data[23] == 0 && data[0] == (UINT64_C(1) << 32));
+        uint64_t pos_oob = UINT64_C(1) << 40;
+        OPT_CHECK(chart_submit_one(chart, (const uint8_t *)&pos_oob, &last) == CHART_NATIVE);
+    }
     *(uint64_t *)(chunks[18] + 0x14a8) = 80;
     chart_drain(chart, surface, node, 1);
     OPT_CHECK(q->size == 24);
     chart_drain(chart, surface, node, 0);
-    OPT_CHECK(q->size == 6 && q->head == 16 && ticks[17] == 120 && ticks[18] == 80);
-    OPT_CHECK(!chart_submit(chart, 0, 1));
+    OPT_CHECK(q->size == 6 && q->head == 17 && ticks[17] == 120 && ticks[18] == 80);
+    {
+        uint64_t pos0 = 0;
+        OPT_CHECK(chart_submit_one(chart, (const uint8_t *)&pos0, &last) == CHART_NATIVE);
+    }
     *(uint64_t *)(chunks[18] + 0x14a8) = 79;
     chart_drain(chart, surface, node, 0);
-    OPT_CHECK(q->size == 1 && q->head == 21 && ticks[22] == 120 && ticks[23] == 80);
+    OPT_CHECK(q->size == 1 && q->head == 22 && ticks[22] == 120 && ticks[23] == 80);
     return 0;
 }
 
