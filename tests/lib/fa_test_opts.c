@@ -1,3 +1,4 @@
+#include <math.h>
 // Exercise the same entry points that the game calls, with a synthetic layout.
 #define OPT_CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 
@@ -45,12 +46,36 @@ static int test_energy(void) {
             float stats = 0;
             for (int i = 0; i < 7; i++) {
                 src[i].buf = 1;
-                src[i].capacity = 8;
+                src[i].capacity = limited ? 10 : 8;
             }
             OPT_CHECK(gd[k](&g) == 49.0);
             ud[k](&g, 0.1, &stats);
             for (int i = 0; i < 7; i++) OPT_CHECK(src[i].buf == 1.7000000000000002);
             OPT_CHECK(g.total == -1 && stats == 4.9f && !ctx->pending_live);
+        }
+        // Win64 useDemand compares epsilon >= factor (unordered continues).
+        // Exercise four SIMD lanes plus a scalar tail. A NaN capacity is
+        // the first operand of the final MINSD, so the finite sum wins.
+        g.limit = 7;
+        g.applied = 0;
+        for (int i = 0; i < 7; ++i) {
+            src[i].buf = 1;
+            src[i].capacity = NAN;
+        }
+        float edge = 0;
+        OPT_CHECK(gd[k](&g) == 49);
+        ud[k](&g, 1e-9, &edge);
+        OPT_CHECK(!g.applied && g.total == 49 && edge == 0);
+        ud[k](&g, 1, &edge);
+        for (int i = 0; i < 7; ++i) OPT_CHECK(src[i].buf == 8);
+        for (int i = 0; i < 7; ++i) src[i].capacity = 10;
+        g.applied = 0;
+        OPT_CHECK(gd[k](&g) == 14);
+        ud[k](&g, NAN, &edge);
+        OPT_CHECK(g.applied && g.total == -1 && isnan(edge));
+        for (int i = 0; i < 7; ++i) {
+            OPT_CHECK(isnan(src[i].buf));
+            src[i].buf = 1.7000000000000002;
         }
         g.limit = -0.0;
         g.drain = 1;
