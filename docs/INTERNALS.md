@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-This branch targets Factorio 2.1.28 on x86-64 Windows. It shares the core allocator and control behavior prefetching with `main`. The [default preset](CONFIGURATION.md#optional-features) also enables electric network, entity update and radar optimizations.
+This branch targets Factorio 2.1.28 on x86-64 Windows. It shares the core allocator and control behavior prefetching with `main`. The [default preset](CONFIGURATION.md#optional-features) also enables ordered circuit skipping, electric network, entity, radar, chart and collector optimizations.
 
 ## Core allocator
 
@@ -18,6 +18,8 @@ This branch targets Factorio 2.1.28 on x86-64 Windows. It shares the core alloca
 The `version.dll` proxy exports 17 version APIs and forwards calls to the system library. At process attach, it checks the [executable name](CONFIGURATION.md#process-detection) and redirects imports in the main executable and loaded runtime libraries. It supports the Windows heap APIs used by static CRT builds and allocation functions imported by dynamic CRT builds. Pre-existing blocks and private heaps continue to use Windows. `HeapSize` reports a pool block's slot size, which can exceed the requested size.
 
 The game hooks use runtime type information, PE function ranges and instruction decoding. The installer checks the relevant layouts and prepares each group of patch sites before writing. Generated bridges and trampolines become executable after construction. Install the proxy before launch so simulation threads are not running during these changes.
+
+Five paths depend on the 2.1.28 Win64 PE layout. Before any code patches, the installer checks the image size, executable range and fingerprint of the relocation-free `.text` section. It uses image-relative addresses with the loaded base. A mismatch disables those five paths together. The original decoded hooks remain independent.
 
 ## Control behavior prefetching (`FA_CB_OPT`)
 
@@ -37,13 +39,17 @@ Batches with at most `D1` behaviors skip the pipeline and use regular virtual di
 | `FA_CB_OPT` | Behavior |
 | :---: | :--- |
 | `0` | Original Factorio worker. |
-| `1` | Batched prefetching, using temporal `PREFETCHT0` hints for the behavior body. |
-| `2` | Default on Windows. Batched prefetching using non-temporal `PREFETCHNTA` body reads and temporal pointer and network hints. |
+| `1` | Default outside AMD. Batched prefetching, using temporal `PREFETCHT0` hints for the behavior body. |
+| `2` | Default on AMD. Batched prefetching using non-temporal `PREFETCHNTA` body reads and temporal pointer and network hints. |
 | `3` | Batching alone, a baseline for measuring the effect of prefetching. |
 
 ### Mode 2 state write hints
 
 Mode 2 can replace the last body read hint with a write hint (`PREFETCHW`) at the state byte of the behavior. This requires CPU support for `PRFCHW` and a decoded state offset between `0x1c0` and `0x1ff`, at least 64 bytes after each wire field. Otherwise the read hint is used. Set `FA_CB_PREFETCHW=0` to disable the write hint.
+
+### Ordered skipping
+
+`FA_CB_SKIP=3` checks the current class, connection tick, red and green change registers, pending output and class-specific state immediately before dispatch. It keeps the original batch indices and finish calls. This Windows implementation retains no network pointers across calls. It supports inserters, assemblers, agricultural towers, belts, furnaces, collectors, lamps, drills, display panels, logistic containers and arithmetic and decider combinators. Idle combinators still call their native energy source. Any unrecognized or busy behavior runs normally.
 
 ## Electric networks
 
@@ -53,11 +59,21 @@ The energy hooks require AVX2 and matching `ElectricSourceGroup::getDemand` and 
 - `FA_EN_SPARSE=1` records changed blocks during demand calculation. At full power, eligible groups can update just those blocks. If the log is unavailable, the inputs change or more than 25% of the blocks change, the group can fall back to a dense update.
 - `FA_EN_WINDOW=1` divides demand calculations between the calling thread and one helper. A window needs at least two eligible groups with non-overlapping buffers and at least 4,096 sources by default. Work is assigned largest group first. The caller consumes results in game traversal order and rechecks the input ranges before reuse.
 
+The SIMD and scalar paths preserve MSVC clamp operand order and the ordered comparison with the minimum factor.
+
 Sparse replay and parallel windows run within `ElectricNetworkManager::update`. They can request the shared demand hooks independently. See [diagnostic counters](TROUBLESHOOTING.md#verifying-energy-updates) for verification modes.
 
 ## Entity updates
 
 With `FA_EOL_OPT=2`, the installer checks eight entity update loops. Each bridge prefetches upcoming nodes and entity data while updates stay on the main thread. A positive `FA_EOL_MASK` selects a subset using the [documented bit positions](CONFIGURATION.md#optional-features). If any selected loop fails validation, the group stays native.
+
+`FA_EOL_WIN=4` follows a four-node inserter window, rereading live links after each update. It selects a target using the pickup flag, held count and current stack size. Known belt and crafting-machine targets get an additional hint for the transport line or inventory. Updates always use the Win64 receiver and mutable iterator.
+
+## Chart batching and collector arms
+
+`FA_CHART_BATCH=1` hooks the inner request method, leaving sharing to the original caller. It handles duplicates and inserts at the correct end of an existing MSVC deque. Growth and bucket creation stay native. The drain hook runs after the game sets its budget. It refreshes timestamps and clears pending bits for consecutive clean entries, leaving the last item and all dirty work to the game.
+
+`FA_AC_BLEND=2` reduces both scratch vectors before allocation using the two single-precision expansion counts. It keeps native selection, tie handling and deallocation. `FA_AC_NURBS=1` specializes interior points of validated quadratic curves with three to 64 control points. It preserves the native sequence of float and double rounding operations and leaves adaptive stepping in the original loop. Unsupported inputs resume the original instructions.
 
 ## Radar
 

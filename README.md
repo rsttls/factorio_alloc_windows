@@ -2,7 +2,7 @@
 
 > **Use this branch only with Factorio 2.1.28 on x86-64 Windows.** For other versions, use [main](https://github.com/rsttls/factorio_alloc_windows/tree/main).
 >
-> **`FA_ALL_OPT=1` is the Windows default.** Install `version.dll` next to `factorio.exe` and launch normally. This branch shares the core allocator with `main` and adds electric network, entity update and radar optimizations. Set `FA_ALL_OPT=0` for the allocator alone, with individual feature overrides unset.
+> **`FA_ALL_OPT=1` is the Windows default.** Install `version.dll` next to `factorio.exe` and launch normally. This branch shares the core allocator with `main` and adds optimizations for circuits, electric networks, entity updates, radar, charts and asteroid collectors. Set `FA_ALL_OPT=0` for the allocator alone, with individual feature overrides unset.
 
 A custom memory allocator and performance optimization library for Factorio, designed to improve UPS (updates per second) without changing the game executable on disk, your saves or your mods.
 
@@ -17,9 +17,10 @@ This repository contains the Windows x64 port of [factorio_alloc for Linux](http
 - A 128 GiB virtual allocation pool with 1 GiB huge pages, 2 MiB large pages and automatic fallback to 4 KiB pages.
 - Allocation grouping by call site, size class and enclosing function using the Windows exception directory (`.pdata`). No PDB is required.
 - Slab allocation, cache-line coloring, worker thread caches and automatic trimming of idle memory.
-- Batched prefetching for control network behaviors.
+- Batched control behavior updates with ordered skipping of quiet circuits.
 - AVX2 electric demand calculations, sparse energy updates and parallel work on eligible networks.
-- Main-thread entity prefetching and BMI2 radar lookups and sector selection.
+- Main-thread entity and inserter target prefetching, BMI2 radar lookups and batched chart updates.
+- Shorter blend calculations and quadratic spline evaluation for Space Age collector arms.
 
 **Performance gains depend on your CPU, save and configuration.**
 
@@ -29,7 +30,7 @@ The following measurements are from **Linux only**. Windows performance has not 
 
 These results come from [Experiment 23](https://github.com/rsttls/factorio_alloc/blob/4512ed20252239ec5fc6e8b5156cb14baecc18a7/EXPERIMENTS.md?plain=1#L612) on experimental snapshot `b29e9e677787`. Each configuration ran twice for 2,000 ticks per save. Simulation checksums matched across all 40 runs for their respective saves.
 
-Both Linux configurations used `FA_HUGE_TEXT=2` and either `FA_CB_OPT=1` on Intel or `FA_CB_OPT=2` on AMD. The full configuration added the electric network, entity update and radar optimizations. Windows uses `FA_CB_OPT=2` on both CPUs and has no `FA_HUGE_TEXT` setting.
+Both Linux configurations used `FA_HUGE_TEXT=2` and either `FA_CB_OPT=1` on Intel or `FA_CB_OPT=2` on AMD. The full configuration added the electric network, entity update and radar optimizations. These measurements predate the five additional Windows features below. Windows has no `FA_HUGE_TEXT` setting.
 
 ### Linux on Intel Core i7-12700KF
 
@@ -112,10 +113,14 @@ See [huge-page configuration](docs/HUGE_PAGES.md) for setup, sizing and verifica
 
 The Windows preset requests these settings at startup.
 
-- `FA_CB_OPT=2` batches control behavior updates and prefetches behavior data.
+- `FA_CB_OPT=2` on AMD and `1` elsewhere batches control behavior updates. `FA_CB_SKIP=3` skips quiet behaviors in their original dispatch order.
 - `FA_EN_OPT=1`, `FA_EN_SPARSE=1` and `FA_EN_WINDOW=1` use AVX2 for energy demand, skip unchanged blocks at full power and split eligible work between two threads.
-- `FA_EOL_OPT=2` prefetches entities while the main thread walks eight update lists.
+- `FA_EOL_OPT=2` prefetches entities while the main thread walks eight update lists. `FA_EOL_WIN=4` looks ahead to the pickup or drop target of each inserter.
 - `FA_RADAR_OPT=1` and `FA_RADAR_SCAN=4` use BMI2 for chart lookups and search radar sectors by column.
+- `FA_CHART_BATCH=1` handles pending chart requests and removes consecutive clean entries with BMI2.
+- `FA_AC_BLEND=2` and `FA_AC_NURBS=1` reduce the work needed to move asteroid collector arms.
+
+The five new modes require the exact supported 2.1.28 Win64 executable layout. Check `FA_STATS=1` for `cbsk`, `eolw`, `chart`, `acb` and `acn`. The Windows preset excludes relaxed modes.
 
 Individual variables override either value of `FA_ALL_OPT`. For example, `FA_RADAR_SCAN=0` keeps chart lookup optimization and leaves sector selection to Factorio.
 

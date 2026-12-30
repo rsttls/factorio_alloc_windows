@@ -42,4 +42,4 @@ The source modules in `src/` compile through `factorio_alloc_windows.c`. Compile
 
 ## Testing
 
-Run `make test` for the quick suite, including energy, entity and radar regression checks. Run `make -C tests full` for the extended randomized suite or `make -C tests matrix` for allocator flag combinations. The [Factorio 2.1.28 correctness checks](../tests/README.md#factorio-2128-correctness-checks) require a local Windows game installation and Wine. See [tests/README.md](../tests/README.md) for MSVC and MinGW-w64 test builds.
+Run `make test` for the quick suite, including preset, circuit, energy, entity, radar, chart and collector regression checks. Run `make -C tests full` for the extended randomized suite or `make -C tests matrix` for allocator flag combinations. The [Factorio 2.1.28 correctness checks](../tests/README.md#factorio-2128-correctness-checks) require a local Windows game installation and Wine. See [tests/README.md](../tests/README.md) for MSVC and MinGW-w64 test builds.

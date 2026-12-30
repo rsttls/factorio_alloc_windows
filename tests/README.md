@@ -69,7 +69,8 @@ The `FA_TESTING` build supports two extra environment variables.
 | `sym_grouping` | calls of one function share an arena, functions do not, also behind wrappers like those of the static CRT. Every call has its own arena with `FA_SYM=0` and `FA_PC_SHIFT=0` |
 | `decoder_patch` | Historical 2.0.77 and 2.1.23 code samples exercise the control behavior decoder and rejection of a one-byte mutation. These are test fixtures only. |
 | `detours_cb` | the workers of `FA_CB_OPT` with these functions in all modes. Every item is updated once, in order and by the function of its class, for many batch sizes and distances |
-| `opts` | Grouped patch failure, truncated priority tables, entity iterator changes and unsupported loops. On AVX2 CPUs it checks rounding, replay fallback, worker ownership and cleanup. On BMI2 CPUs it checks negative radar coordinates, ties, holes and pending sectors. |
+| `factorio_preset` | Default preset, alias priority, individual overrides and rejection of an unsupported PE. |
+| `opts` | Ordered circuit wakeups and power draws, inserter iterator changes, collector blend bounds and a full spline recurrence. Grouped patch failure, truncated priority tables, entity iterator changes and unsupported loops. On AVX2 CPUs it checks rounding, replay fallback, worker ownership and cleanup. On BMI2 CPUs it checks wrapped chart deques, dirty boundaries, negative radar coordinates, ties, holes and pending sectors. |
 | `process_exit` | the process ends while six threads allocate, also with statistics |
 | `factorio_proxy` | a program named after Factorio imports `version.dll`, Windows loads the proxy and the allocator starts without any variable. All 17 functions of `version.dll` are exported and a version query reaches the real library |
 | `other_program` | another program keeps its heap, the exported functions work, `fa_install_hooks` replaces the heap later |
@@ -97,8 +98,8 @@ The script clears inherited `FA_*` settings and runs unmodified Factorio first. 
 
 | Run | What it checks |
 | :--- | :--- |
-| `default` | With `FA_ALL_OPT` unset, all seven modes activate, including eight entity loops. |
-| `allocator` | `FA_ALL_OPT=0` keeps the allocator and turns all seven game modes off. |
+| `default` | With `FA_ALL_OPT` unset, all twelve modes activate, including eight entity loops. |
+| `allocator` | `FA_ALL_OPT=0` keeps the allocator and turns all twelve game modes off. |
 | `workers` | `FA_EN_WINDOW_MIN=256` exercises parallel work on the small map. `FA_RADAR_SCAN=0` leaves chart lookups active. |
 | `verify` | Explicit `FA_ALL_OPT=1` with sparse and parallel verification, a lower worker threshold and deeper entity prefetching. Both verification counters must show checks with zero mismatches. |
 | `window` | `FA_ALL_OPT=0` with `FA_EN_WINDOW=5` and a lower threshold exercises four-way work without sparse replay. |

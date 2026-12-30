@@ -8,8 +8,8 @@ Use this branch only with Factorio 2.1.28 on x86-64 Windows. The [drop-in proxy]
 
 Set environment variables before starting Factorio. Individual settings take precedence over the preset in either direction.
 
-- With no overrides, the proxy requests all seven game optimizations.
-- Set `FA_RADAR_SCAN=0` to leave sector selection to Factorio and keep the other six settings.
+- With no overrides, the proxy requests all twelve game optimizations.
+- Set `FA_RADAR_SCAN=0` to leave sector selection to Factorio and keep the other settings.
 - Set `FA_ALL_OPT=0` with no other optimization flags to run just the allocator.
 - Set `FA_ALL_OPT=0` and `FA_CB_OPT=1` to enable only temporal control behavior prefetching.
 
@@ -56,8 +56,9 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `FA_ALL_OPT` | `1` | Request `FA_CB_OPT=2`, `FA_EN_OPT=1`, `FA_EN_SPARSE=1`, `FA_EN_WINDOW=1`, `FA_EOL_OPT=2`, `FA_RADAR_OPT=1` and `FA_RADAR_SCAN=4`. Setting this to `0` changes each mode’s default to `0`. Individual values still take precedence. |
-| `FA_CB_OPT` | `2` | Control behavior updates (`0` native, `1` temporal prefetch, `2` non-temporal body prefetch, `3` batching alone). See [control behavior prefetching](INTERNALS.md#control-behavior-prefetching-fa_cb_opt). |
+| `FA_ALL_OPT` | `1` | Request the twelve modes below. `FA_OPT_ALL` is an alias with lower priority. Setting this to `0` changes each optimization mode’s default to `0`. Individual values still take precedence. |
+| `FA_CB_OPT` | `2` AMD, `1` elsewhere | Control behavior updates (`0` native, `1` temporal prefetch, `2` non-temporal body prefetch, `3` batching alone). See [control behavior prefetching](INTERNALS.md#control-behavior-prefetching-fa_cb_opt). |
+| `FA_CB_SKIP` | `3` | Skip quiet circuit updates at their original dispatch positions. Requires an active `FA_CB_OPT` worker. |
 | `FA_CB_PREFETCHW` | `1` | Allow the guarded state write hint in mode `2` on supported CPUs. |
 | `FA_CB_BATCH` | `64` | Maximum behaviors claimed at a time (clamped to `8`–`128`). |
 | `FA_CB_D1` | `16` | Stage 0 lookahead distance in behaviors. |
@@ -69,9 +70,15 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 | `FA_EN_WINDOW` | `1` | Parallel demand calculation (`0` off, `1` two threads, `2` check predicted order without dispatch, `3` two threads with serial verification, `4` three threads, `5` four threads). |
 | `FA_EN_WINDOW_MIN` | `4096` | Minimum total sources for parallel work across at least two eligible groups. Values below `1` become `1`. |
 | `FA_EOL_OPT` | `2` | Main-thread entity prefetching (`0` off, `1` first six lists, `2` all eight, `3` all eight with deeper lookahead). |
+| `FA_EOL_WIN` | `4` | Four-node inserter lookahead with state-dependent target and inventory or belt hints. Requires `FA_EOL_OPT=1` or `2` with inserters selected. |
 | `FA_EOL_MASK` | `0` | Positive decimal or `0x` mask overriding the enabled mode's list selection. Bits 0 through 7 select inserters, assembling machines, furnaces, labs, asteroids, projectiles, asteroid collectors and radars, respectively. Zero uses the mode's lists. |
 | `FA_RADAR_OPT` | `1` | BMI2 `PDEP` for `Util::mortonIndex` (`0` off, `1` in-place stub, `2` verify, `3` C detour). |
 | `FA_RADAR_SCAN` | `4` | BMI2 sector selection in `Radar::scanSector` (`0` off, `1` ordered axes, `2` verify, `3` ordered axes with prefetch, `4` columns first, `5` columns first with prefetch). |
+| `FA_CHART_BATCH` | `1` | Use existing chart queue capacity and batch clean entries. Requires BMI2 independently of radar. |
+| `FA_AC_BLEND` | `2` | Limit collector arm scratch arrays to the rows the native selector can use. |
+| `FA_AC_NURBS` | `1` | Evaluate quadratic collector arm points and tangents together. |
+
+For `FA_CB_SKIP`, `FA_EOL_WIN`, `FA_CHART_BATCH`, `FA_AC_BLEND` and `FA_AC_NURBS`, Windows supports only the listed mode and `0` (off). Other values disable that feature. These five modes require a matching 2.1.28 code section. See [activation fields](TROUBLESHOOTING.md#compatibility-and-diagnostics).
 
 The control behavior lookaheads are nonnegative and clamped to `D1 >= D2 >= D3`. Batches of length `D1` or less skip the pipeline.
 
@@ -88,6 +95,6 @@ The proxy normally skips allocator initialization and import hooks in other prog
 ## Differences from the Linux version
 
 - The [Linux 2.1.28 branch](https://github.com/rsttls/factorio_alloc/tree/2.1.28) requires an explicit `FA_ALL_OPT=1`. Windows selects it automatically for Factorio.
-- The Windows preset uses `FA_CB_OPT=2` on all CPUs. The Linux preset uses mode `2` on AMD and mode `1` elsewhere.
+- Both presets select control behavior prefetching by CPU vendor. Windows keeps ordered dispatch and omits the Linux experimental relaxed modes.
 - Windows uses a DLL proxy and PE exception data. The Linux options `FA_HUGE_TEXT` and `FA_INHERIT` do not apply.
 - Windows uses `FA_TRIM` to return idle pages automatically. The Linux game calls `malloc_trim`.

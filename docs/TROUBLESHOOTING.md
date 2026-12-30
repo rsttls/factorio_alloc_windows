@@ -13,12 +13,12 @@ $env:FA_STATS = "1"
 .\factorio.exe 2> fa-stats.txt
 ```
 
-After a normal exit, check `fa-stats.txt` for `[FA-WIN]` lines. The DLL sends the same information to `OutputDebugStringA`. The default preset requests seven game optimizations. Check the activation fields to see which ones installed.
+After a normal exit, check `fa-stats.txt` for `[FA-WIN]` lines. The DLL sends the same information to `OutputDebugStringA`. The default preset requests twelve game optimizations. Check the activation fields to see which ones installed.
 
 | Field | Meaning |
 | :--- | :--- |
 | `sym=1(... entries)` | Function grouping is requested. A positive entry count means a grouping table is available. |
-| `cb=2(b=64,16/10/4,on=1)` | Control behavior mode 2 installed with its default batch size and prefetch distances. |
+| `cb=2(b=64,16/10/4,on=1)` or `cb=1(...,on=1)` | The default worker is mode 2 on AMD and mode 1 elsewhere. |
 | `cbw=1` | The state write hint is active. `cbm:beg` starts the decoded layout. |
 | `opts: all=1` | The preset is enabled. Individual overrides may change the following modes. |
 | `en=1(on=1)` | The shared AVX2 demand hooks installed. The `on` field can be 1 even with `FA_EN_OPT=0`. |
@@ -26,10 +26,16 @@ After a normal exit, check `fa-stats.txt` for `[FA-WIN]` lines. The DLL sends th
 | `enw=1(on=1,min=4096)` | Parallel demand is active with the default source threshold. |
 | `eol=2(n=8)` | All eight selected entity loops installed. |
 | `radar=1(on=1)` and `rscan=4(on=1)` | Both BMI2 radar hooks installed. |
+| `cbsk=3(on=1)` | Ordered quiet behavior skipping installed. |
+| `eolw=4(on=1)` | Inserter window installed. |
+| `chart=1(on=1)` | Both chart request and queue hooks installed. |
+| `acb=2(on=1)` and `acn=1(on=1)` | Collector arm blend and spline hooks installed. |
+
+With `FA_STATS=2`, check `skipped`, `rows_saved`, `samples`, `submitted` (including duplicates) and `drained` for actual work. Idle features can report zero even when installed. A save without asteroid collectors should have no arm activity.
 
 ### A hook stays off
 
-Check for inherited `FA_*` overrides and startup warnings. Energy needs AVX2 and radar needs BMI2. The DLL also checks executable layout, including PE exception data and decoded instructions. A failed check leaves the affected code native. No PDB is required. `FA_SYM=0` disables grouping by function while leaving game hook discovery enabled.
+Check for inherited `FA_*` overrides and startup warnings. Energy needs AVX2 and radar and chart batching need BMI2. If all five new modes stay off, check that the executable matches the tested Win64 build. Earlier modifications to its code section can also prevent a match. The DLL also checks executable layout, including PE exception data and decoded instructions. A failed check leaves the affected code native. No PDB is required. `FA_SYM=0` disables grouping by function while leaving game hook discovery enabled.
 
 A control behavior warning or `cbm:off` means the allocator could not validate the update function. Factorio keeps its original worker. This warning can appear even without statistics.
 
