@@ -123,6 +123,7 @@
 #include "src/fa_eol.c"
 #include "src/fa_radar.c"
 #include "src/fa_radar_scan.c"
+#include "src/fa_ac.c"
 #include "src/fa_alloc.c"
 #include "src/fa_hooks.c"
 #include "src/fa_dll.c"

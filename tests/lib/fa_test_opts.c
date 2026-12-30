@@ -398,11 +398,27 @@ static int test_cb_skip(void) {
     return 0;
 }
 
+static int test_blend(void) {
+    uint8_t b[0xa0] = {0}, prop[12] = {0};
+    *(float *)(b + 8) = *(float *)(b + 0x48) = 0.5f;
+    b[0x18] = b[0x58] = 32;
+    OPT_CHECK(ac_rows(b, 8, prop) == 1);
+    *(float *)b = 2.5f;
+    *(float *)(b + 4) = 1.99f;
+    OPT_CHECK(ac_rows(b, 8, prop) == 8);
+    prop[8] = 1;
+    OPT_CHECK(ac_rows(b, 8, prop) == 3);
+    *(float *)(b + 4) = NAN;
+    OPT_CHECK(ac_rows(b, 8, prop) == 8);
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();
     if (!err) err = test_cb_skip();
+    if (!err) err = test_blend();
     if (!err && fa_has_bmi2()) err = test_radar();
     if (err || !fa_has_avx2()) return err;
     err = test_energy();
