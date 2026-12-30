@@ -109,3 +109,14 @@ FA_EXPORT uint32_t __cdecl fa_test_check_heap(void) {
 
 #include "fa_test_cb.c"
 #include "fa_test_opts.c"
+
+// Query requested modes separately from active hooks on a non-game PE.
+FA_EXPORT int __cdecl fa_test_preset(int expected) {
+    int all = expected == 1 || expected == 3;
+    int extra = expected == 1 || expected == 2;
+    return cfg_all_opt == all && cfg_cb_opt == (all ? fa_default_cb_mode() : 0) &&
+           cfg_cb_skip == extra * 3 && cfg_eol_win == extra * 4 &&
+           cfg_chart_batch == extra && cfg_ac_blend == extra * 2 && cfg_ac_nurbs == extra &&
+           !fa_2128 && !cb_skip_active && !eol_win_active &&
+           !chart_batch_active && !ac_blend_active && !ac_nurbs_active;
+}

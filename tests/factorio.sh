@@ -46,9 +46,11 @@ scenario native
 cp "$proxy" bin/x64/version.dll
 # An ordinary launch must install the full preset without any feature flags.
 scenario default
-grep -Fq 'cb=2(b=64,16/10/4,on=1)' default/run.log
+grep -Eq 'cb=[12]\(b=64,16/10/4,on=1\)' default/run.log
+grep -Fq 'eolw=4(on=1) acb=2(on=1) acn=1(on=1) chart=1(on=1) cbsk=3(on=1)' default/run.log
 grep -Fq 'all=1 en=1(on=1) ensp=1(on=1,th=25) enw=1(on=1,min=4096) eol=2(n=8) radar=1(on=1) rscan=4(on=1)' default/run.log
 scenario allocator FA_ALL_OPT=0
+grep -Fq 'eolw=0(on=0) acb=0(on=0) acn=0(on=0) chart=0(on=0) cbsk=0(on=0)' allocator/run.log
 grep -Fq 'cb=0(b=64,16/10/4,on=0)' allocator/run.log
 grep -Fq 'all=0 en=0(on=0) ensp=0(on=0,th=25) enw=0(on=0,min=4096) eol=0(n=0) radar=0(on=0) rscan=0(on=0)' allocator/run.log
 # This small map needs a lower threshold to exercise parallel work.

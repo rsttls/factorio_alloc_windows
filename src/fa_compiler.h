@@ -221,6 +221,19 @@ FA_INLINE uint64_t fa_atomic_fetch_add_u64(volatile uint64_t *p, uint64_t add) {
 #endif
 }
 
+static int fa_default_cb_mode(void) {
+    // Match Linux's AuthenticAMD selection.
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuid(r, 0);
+    uint32_t b = r[1], c = r[2], d = r[3];
+#else
+    uint32_t a = 0, b, c = 0, d;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+#endif
+    return (b == 0x68747541U && d == 0x69746e65U && c == 0x444d4163U) ? 2 : 1;
+}
+
 static int fa_has_prefetchw(void) {
 #if defined(_MSC_VER) && !defined(__clang__)
     int r[4];
