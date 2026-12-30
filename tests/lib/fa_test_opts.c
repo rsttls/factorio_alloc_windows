@@ -491,6 +491,55 @@ static int test_spline(void) {
     return 0;
 }
 
+static int test_chart_batch(void) {
+    // Wrapped deque, front/back priority, duplicate and growth fallback.
+    static uint8_t chart[160], surface[224], map[448], node[64], nil[32];
+    static uint8_t chunks[24][0x14b0];
+    static uint64_t ticks[24], bits[64], data[24];
+    static uint8_t *subs[24], *cells[24];
+    static FaChartCol cols[2];
+    memset(bits, 0, sizeof(bits));
+    *(void **)(chart + 0x58) = bits;
+    *(void **)(chart + 0x60) = bits + 64;
+    *(void **)(chart + 0x70) = nil;
+    *(void **)(nil + 8) = node;
+    *(void **)node = *(void **)(node + 16) = nil;
+    *(uint64_t *)(node + 32) = 80;
+    ChartDeque *q = (ChartDeque *)(node + 40);
+    q->head = 23;
+    q->size = 0;
+    q->cap = 24;
+    q->data = data;
+    for (unsigned i = 0; i < 24; ++i) {
+        ticks[i] = 80;
+        subs[i] = (uint8_t *)&ticks[i];
+        cells[i] = chunks[i];
+        *(uint64_t *)(chunks[i] + 0x14a8) = 79;
+    }
+    cols[0].entries = (const uint64_t *const *)subs;
+    cols[1].entries = (const uint64_t *const *)cells;
+    cols[0].y_hi = cols[1].y_hi = 24;
+    *(void **)(chart + 24) = cols;
+    *(void **)(surface + 24) = cols + 1;
+    chart[36] = surface[36] = 1;
+    *(void **)(surface + 0xd0) = map;
+    *(uint64_t *)(map + 0x1b0) = 120;
+    for (uint64_t i = 1; i < 24; ++i) OPT_CHECK(chart_submit(chart, i << 32, 1));
+    OPT_CHECK(chart_submit(chart, 0, 0) && chart_submit(chart, 0, 0));
+    OPT_CHECK(q->size == 24 && q->head == 22 && !data[22] && data[0] == (UINT64_C(2) << 32));
+    OPT_CHECK(!chart_submit(chart, UINT64_C(1) << 40, 1));
+    *(uint64_t *)(chunks[18] + 0x14a8) = 80;
+    chart_drain(chart, surface, node, 1);
+    OPT_CHECK(q->size == 24);
+    chart_drain(chart, surface, node, 0);
+    OPT_CHECK(q->size == 6 && q->head == 16 && ticks[17] == 120 && ticks[18] == 80);
+    OPT_CHECK(!chart_submit(chart, 0, 1));
+    *(uint64_t *)(chunks[18] + 0x14a8) = 79;
+    chart_drain(chart, surface, node, 0);
+    OPT_CHECK(q->size == 1 && q->head == 21 && ticks[22] == 120 && ticks[23] == 80);
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_priority_table();
@@ -499,6 +548,7 @@ FA_EXPORT int __cdecl fa_test_opts(void) {
     if (!err) err = test_blend();
     if (!err) err = test_spline();
     if (!err && fa_has_bmi2()) err = test_radar();
+    if (!err && fa_has_bmi2()) err = test_chart_batch();
     if (err || !fa_has_avx2()) return err;
     err = test_energy();
     if (!err) err = test_workers();
