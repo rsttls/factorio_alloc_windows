@@ -330,6 +330,12 @@ static int test_entities(void) {
     OPT_CHECK(eol_simple_impl(&head, &iter, test_update, 0xb8, 1) == 1);
     OPT_CHECK(test_receiver == nodes[0] + 0xb0 && iter == &head);
 
+    uintptr_t saved = fa_eol_syms.inserter_upd;
+    fa_eol_syms.inserter_upd = (uintptr_t)test_update;
+    OPT_CHECK(fa_eol_inserter_window(&head, &iter) == 1);
+    OPT_CHECK(test_receiver == nodes[0] + 0xb0 && iter == &head);
+    fa_eol_syms.inserter_upd = saved;
+
     // Refuse a valid-looking Lab header without the inlined update logic.
     uint8_t code[128] = {
         0x48,0x8b,0x06,0x45,0x33,0xff,0x49,0x89,0x06,0x41,0x8b,0xef,0x48,0x3b,0xc6,0x0f,0x84,

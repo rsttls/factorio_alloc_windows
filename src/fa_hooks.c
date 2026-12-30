@@ -390,6 +390,7 @@ static void install_process_hooks(void) {
             if (hm) hook_module_iat(hm, allocs);
         }
     }
+    if (!fa_2128 && cfg_eol_win) fa_2128 = fa_match_2128();
     install_cbm_worker();
     install_en_detours();
     install_eol_opt_detours();

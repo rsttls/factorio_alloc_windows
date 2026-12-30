@@ -208,6 +208,75 @@ static int fa_eol_find_bridges(const FaEolInfo *info, const FaEolSyms *syms,
 // ----------------------------------------------------------------------------
 // AMAC Prefetch Loops (node_off = 0xb8, Projectile = 0x88; Win64 this = cur - 8)
 // ----------------------------------------------------------------------------
+static int eol_win_active;
+
+// Inserter::update tests flags & 4 and heldStack.count < liveStackSize.
+// NotifiableTargeter and DropTarget both store the Entity* at +8.
+static const uint8_t *eol_leg(const uint8_t *e, int *pickup) {
+    *pickup = (e[0x1c4] & 4) && fa_read_u32(e + 0x150) < e[0x21a];
+    return (const uint8_t *)fa_read_u64(e + (*pickup ? 0x198 : 0x1d0));
+}
+
+static void eol_second_hop(const uint8_t *e) {
+    int pickup;
+    const uint8_t *t = eol_leg(e, &pickup);
+    if (!t) return;
+    // Primary Targetable vptr, never the secondary UpdatableEntity.
+    uintptr_t vt = fa_read_u64(t) - exe_base;
+    if (vt == 0x22a4ed8 || vt == 0x2213c08 || vt == 0x20e1d48) {
+        // TransportBelt, UndergroundBelt, Splitter. Connector::line at +16.
+        fa_prefetch_t0((const void *)(fa_read_u64(t + 0xe8) + 0x40));
+        fa_prefetch_t0((const void *)(fa_read_u64(t + 0x110) + 0x40));
+    } else if (vt == 0x21b4128 || vt == 0x2080a80 || vt == 0x22986d8) {
+        // Assembler, furnace and rocket silo result/source inventory.
+        fa_prefetch_t0((const void *)fa_read_u64(t + (pickup ? 0x178 : 0x150)));
+    }
+}
+
+static uint32_t __cdecl fa_eol_inserter_window(void *sent, void **it) {
+    eol_ent_upd_fn update = (eol_ent_upd_fn)fa_eol_syms.inserter_upd;
+    uint32_t count = 0;
+    *it = *(void **)sent;
+    while (*it != sent) {
+        void *cur = *it;
+        void *next = *(void **)cur;
+        *it = next;
+        // Re-read the live four-node window after every update. The callback
+        // may remove even a non-adjacent node or redirect the iterator.
+        if (next != sent) {
+            void *two = *(void **)next;
+            if (two != sent) {
+                void *three = *(void **)two;
+                if (three != sent) {
+                    fa_prefetch_t0(*(void **)three);
+                    const uint8_t *body = (const uint8_t *)three - 0xb8;
+                    fa_prefetch_t0(body + 0x40);
+                    fa_prefetch_t0(body + 0x140);
+                    fa_prefetch_t0(body + 0x180);
+                    fa_prefetch_t0(body + 0x1c0);
+                    fa_prefetch_t0(body + 0x200);
+                    fa_prefetch_t0(body + 0x240);
+                    fa_prefetch_t0(body + 0x280);
+                }
+                const uint8_t *e = (const uint8_t *)two - 0xb8;
+                int pickup;
+                const uint8_t *t = eol_leg(e, &pickup);
+                eol_pf_es((const uint8_t *)fa_read_u64(e + 0x258));
+                if (pickup) eol_pf_cb((const uint8_t *)fa_read_u64(e + 0x260));
+                if (t) {
+                    fa_prefetch_t0(t);
+                    fa_prefetch_t0((const void *)((uintptr_t)t + 0xc0));
+                    fa_prefetch_t0((const void *)((uintptr_t)t + 0x100));
+                }
+            }
+            eol_second_hop((const uint8_t *)next - 0xb8);
+        }
+        update((uint8_t *)cur - 8);
+        ++count;
+    }
+    return count;
+}
+
 static inline uint32_t eol_inserter_impl(void *sent, void **iter_ptr, int deep) {
     eol_ent_upd_fn upd = (eol_ent_upd_fn)fa_eol_syms.inserter_upd;
     void *cur = *(void *const *)sent;
@@ -504,8 +573,10 @@ static void install_eol_opt_detours(void) {
 
     int mask = (cfg_eol_mask > 0) ? cfg_eol_mask : ((cfg_eol_opt == 1) ? 0x3f : 0xff);
     int deep = (cfg_eol_opt >= 3);
+    int window = cfg_eol_win == 4 && !deep && (mask & 1) && fa_2128 &&
+                 fa_eol_syms.inserter_upd == exe_base + 0x494310;
     void *fns_d2[EOL_NUM_BRIDGES] = {
-        (void *)(uintptr_t)fa_eol_inserter_d2,
+        (void *)(uintptr_t)(window ? fa_eol_inserter_window : fa_eol_inserter_d2),
         (void *)(uintptr_t)fa_eol_assembler_d2,
         (void *)(uintptr_t)fa_eol_furnace_d2,
         (void *)(uintptr_t)fa_eol_lab_d2,
@@ -537,6 +608,7 @@ static void install_eol_opt_detours(void) {
     }
     if (fa_seal_code(page, 4096) && fa_apply_patches(patches, count)) {
         eol_opt_count = count;
+        eol_win_active = window;
         return;
     }
 fail:

@@ -491,6 +491,7 @@ static int               cfg_en_sparse_thresh = 25;
 static int               cfg_en_window    = 0;
 static int               cfg_en_window_min = 4096;
 static int               cfg_eol_opt      = 0;
+static int               cfg_eol_win;
 static int               cfg_eol_mask     = 0;
 static int               cfg_radar_opt    = 0;
 static int               cfg_radar_scan   = 0;

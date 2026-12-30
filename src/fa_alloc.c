@@ -96,6 +96,8 @@ static void ensure_init(void) {
         cfg_en_window    = target_proc ? env_flag("FA_EN_WINDOW",    cfg_all_opt ? 1 : 0) : 0;
         cfg_en_window_min = env_flag("FA_EN_WINDOW_MIN", 4096);
         cfg_eol_opt      = target_proc ? env_flag("FA_EOL_OPT",      cfg_all_opt ? 2 : 0) : 0;
+        cfg_eol_win      = target_proc ? env_flag("FA_EOL_WIN",     cfg_all_opt ? 4 : 0) : 0;
+        if (cfg_eol_win != 4) cfg_eol_win = 0;
         {
             char mbuf[32];
             DWORD mn = GetEnvironmentVariableA("FA_EOL_MASK", mbuf, (DWORD)sizeof(mbuf));
@@ -344,13 +346,13 @@ static void on_exit_stats(int is_process_exit) {
     }
     n = snprintf(buf, sizeof(buf),
         "[FA-WIN] opts: all=%d en=%d(on=%d) ensp=%d(on=%d,th=%d) enw=%d(on=%d,min=%d) "
-        "eol=%d(n=%d) radar=%d(on=%d) rscan=%d(on=%d)\n",
+        "eol=%d(n=%d) radar=%d(on=%d) rscan=%d(on=%d) eolw=%d(on=%d)\n",
         cfg_all_opt, cfg_en_opt, en_detour_active,
         cfg_en_sparse, en_sparse_active, cfg_en_sparse_thresh,
         cfg_en_window, en_window_par_active, cfg_en_window_min,
         cfg_eol_opt, eol_opt_count,
         cfg_radar_opt, radar_opt_active,
-        cfg_radar_scan, radar_scan_active);
+        cfg_radar_scan, radar_scan_active, cfg_eol_win, eol_win_active);
     write_stderr_sn(buf, sizeof(buf), n);
     if (cfg_stats >= 2) {
         fa_en_sparse_format_stats(buf, sizeof(buf));
