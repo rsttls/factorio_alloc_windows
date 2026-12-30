@@ -634,12 +634,6 @@ static void write_stderr_raw(const char *s, size_t len) {
     OutputDebugStringA(s);
 }
 
-// Writes one formatted piece, snprintf returned `n` for a buffer of `cap` bytes
-static void write_stderr_sn(const char *buf, size_t cap, int n) {
-    if (n <= 0) return;
-    write_stderr_raw(buf, (size_t)n < cap ? (size_t)n : cap - 1U);
-}
-
 FA_INLINE int meta_bucket(size_t bytes) {
     if (bytes <= 64ULL) return 0;
     uint32_t lg = 64U - fa_clz64(bytes - 1ULL);
