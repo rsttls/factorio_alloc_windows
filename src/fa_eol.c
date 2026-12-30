@@ -212,67 +212,104 @@ static int eol_win_active;
 
 // Inserter::update tests flags & 4 and heldStack.count < liveStackSize.
 // NotifiableTargeter and DropTarget both store the Entity* at +8.
-static const uint8_t *eol_leg(const uint8_t *e, int *pickup) {
-    *pickup = (e[0x1c4] & 4) && fa_read_u32(e + 0x150) < e[0x21a];
-    return (const uint8_t *)fa_read_u64(e + (*pickup ? 0x198 : 0x1d0));
+FA_INLINE void eol_pf_ins_body(const uint8_t *e) {
+    fa_prefetch_t0(e + 0x040);
+    fa_prefetch_t0(e + 0x0c0);
+    fa_prefetch_t0(e + 0x140);
+    fa_prefetch_t0(e + 0x180);
+    fa_prefetch_t0(e + 0x1c0);
+    fa_prefetch_t0(e + 0x200);
+    fa_prefetch_t0(e + 0x240);
+    fa_prefetch_t0(e + 0x280);
 }
 
-static void eol_second_hop(const uint8_t *e) {
-    int pickup;
-    const uint8_t *t = eol_leg(e, &pickup);
+FA_INLINE void eol_pf_ins_1hop_state(const uint8_t *e) {
+    uint16_t flg = 0;
+    memcpy(&flg, e + 0x1c4, 2);
+    uint32_t cnt = fa_read_u32(e + 0x150);
+    uint8_t  lsz = e[0x21a];
+    eol_pf_es((const uint8_t *)(uintptr_t)fa_read_u64(e + 0x258));
+    if ((flg & 0x04U) && cnt < (uint32_t)lsz) {
+        eol_pf_cb((const uint8_t *)(uintptr_t)fa_read_u64(e + 0x260));
+        const uint8_t *tgt = (const uint8_t *)(uintptr_t)fa_read_u64(e + 0x198);
+        if (tgt) {
+            fa_prefetch_t0(tgt + 0x000);
+            fa_prefetch_t0(tgt + 0x0c0);
+            fa_prefetch_t0(tgt + ((flg & 0x10U) ? 0x100 : 0x140));
+        }
+    } else {
+        const uint8_t *tgt = (const uint8_t *)(uintptr_t)fa_read_u64(e + 0x1d0);
+        if (tgt) {
+            fa_prefetch_t0(tgt + 0x000);
+            fa_prefetch_t0(tgt + 0x0c0);
+            fa_prefetch_t0(tgt + 0x100);
+            fa_prefetch_t0(tgt + 0x140);
+        }
+    }
+}
+
+FA_INLINE void eol_second_hop(const uint8_t *e) {
+    uint16_t flg = 0;
+    memcpy(&flg, e + 0x1c4, 2);
+    uint32_t cnt = fa_read_u32(e + 0x150);
+    uint8_t  lsz = e[0x21a];
+    int is_pickup = ((flg & 0x04U) != 0U) && (cnt < (uint32_t)lsz);
+    const uint8_t *t = (const uint8_t *)(uintptr_t)fa_read_u64(e + (is_pickup ? 0x198 : 0x1d0));
     if (!t) return;
     // Primary Targetable vptr, never the secondary UpdatableEntity.
-    uintptr_t vt = fa_read_u64(t) - exe_base;
-    if (vt == 0x22a4ed8 || vt == 0x2213c08 || vt == 0x20e1d48) {
+    uintptr_t vt = (uintptr_t)fa_read_u64(t) - exe_base;
+    if (vt == 0x22a4ed8U || vt == 0x2213c08U || vt == 0x20e1d48U) {
         // TransportBelt, UndergroundBelt, Splitter. Connector::line at +16.
-        fa_prefetch_t0((const void *)(fa_read_u64(t + 0xe8) + 0x40));
-        fa_prefetch_t0((const void *)(fa_read_u64(t + 0x110) + 0x40));
-    } else if (vt == 0x21b4128 || vt == 0x2080a80 || vt == 0x22986d8) {
+        const uint8_t *tl0 = (const uint8_t *)(uintptr_t)fa_read_u64(t + 0xe8);
+        const uint8_t *tl1 = (const uint8_t *)(uintptr_t)fa_read_u64(t + 0x110);
+        if (tl0) fa_prefetch_t0(tl0 + 0x40);
+        if (tl1 && tl1 != tl0) fa_prefetch_t0(tl1 + 0x40);
+    } else if (vt == 0x203e7e0U || vt == 0x21429d8U) {
+        // ContainerEntity, LogisticContainer.
+        const uint8_t *inv = (const uint8_t *)(uintptr_t)fa_read_u64(t + 0xe8);
+        if (inv) fa_prefetch_t0(inv);
+    } else if (vt == 0x21b4128U || vt == 0x2080a80U || vt == 0x22986d8U) {
         // Assembler, furnace and rocket silo result/source inventory.
-        fa_prefetch_t0((const void *)fa_read_u64(t + (pickup ? 0x178 : 0x150)));
+        const void *data = (const void *)(uintptr_t)fa_read_u64(t + (is_pickup ? 0x178 : 0x150));
+        if (data) fa_prefetch_t0(data);
     }
 }
 
 static uint32_t __cdecl fa_eol_inserter_window(void *sent, void **it) {
     eol_ent_upd_fn update = (eol_ent_upd_fn)fa_eol_syms.inserter_upd;
+    void *cur = *(void *const *)sent;
+    *it = cur;
     uint32_t count = 0;
-    *it = *(void **)sent;
-    while (*it != sent) {
-        void *cur = *it;
-        void *next = *(void **)cur;
-        *it = next;
-        // Re-read the live four-node window after every update. The callback
-        // may remove even a non-adjacent node or redirect the iterator.
-        if (next != sent) {
-            void *two = *(void **)next;
-            if (two != sent) {
-                void *three = *(void **)two;
-                if (three != sent) {
-                    fa_prefetch_t0(*(void **)three);
-                    const uint8_t *body = (const uint8_t *)three - 0xb8;
-                    fa_prefetch_t0(body + 0x40);
-                    fa_prefetch_t0(body + 0x140);
-                    fa_prefetch_t0(body + 0x180);
-                    fa_prefetch_t0(body + 0x1c0);
-                    fa_prefetch_t0(body + 0x200);
-                    fa_prefetch_t0(body + 0x240);
-                    fa_prefetch_t0(body + 0x280);
-                }
-                const uint8_t *e = (const uint8_t *)two - 0xb8;
-                int pickup;
-                const uint8_t *t = eol_leg(e, &pickup);
-                eol_pf_es((const uint8_t *)fa_read_u64(e + 0x258));
-                if (pickup) eol_pf_cb((const uint8_t *)fa_read_u64(e + 0x260));
-                if (t) {
-                    fa_prefetch_t0(t);
-                    fa_prefetch_t0((const void *)((uintptr_t)t + 0xc0));
-                    fa_prefetch_t0((const void *)((uintptr_t)t + 0x100));
-                }
-            }
-            eol_second_hop((const uint8_t *)next - 0xb8);
+
+    void *w1 = (cur && cur != sent) ? *(void *const *)cur : sent;
+    void *w2 = (w1  && w1  != sent) ? *(void *const *)w1  : sent;
+    void *w3 = (w2  && w2  != sent) ? *(void *const *)w2  : sent;
+    void *w4 = (w3  && w3  != sent) ? *(void *const *)w3  : sent;
+
+    while (cur != sent) {
+        void *n1 = *(void *const *)cur;
+        *it = n1;
+        if (FA_UNLIKELY(n1 != w1)) {
+            w1 = n1;
+            w2 = (w1 && w1 != sent) ? *(void *const *)w1 : sent;
+            w3 = (w2 && w2 != sent) ? *(void *const *)w2 : sent;
+            w4 = (w3 && w3 != sent) ? *(void *const *)w3 : sent;
         }
+        void *w_new = (w4 && w4 != sent) ? *(void *const *)w4 : sent;
+        if (w_new && w_new != sent) fa_prefetch_t0(w_new);
+
+        if (w3 && w3 != sent) eol_pf_ins_body((const uint8_t *)w3 - 0xb8);
+        if (w2 && w2 != sent) eol_pf_ins_1hop_state((const uint8_t *)w2 - 0xb8);
+        if (w1 && w1 != sent) eol_second_hop((const uint8_t *)w1 - 0xb8);
+
         update((uint8_t *)cur - 8);
-        ++count;
+        cur = *it;
+        count++;
+
+        w1 = w2;
+        w2 = w3;
+        w3 = w4;
+        w4 = w_new;
     }
     return count;
 }
