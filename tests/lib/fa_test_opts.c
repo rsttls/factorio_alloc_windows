@@ -350,51 +350,67 @@ static int test_entities(void) {
     return 0;
 }
 
-static uint8_t test_consume(void *p, double amount) {
-    *(double *)((uint8_t *)p + 32) -= amount;
-    return 1;
-}
-
 static int test_cb_skip(void) {
     static uint8_t b[1024], net[64], proto[2048], ent[256], es[64];
     static uintptr_t vtable[10];
-    static const uint32_t generic[] = {
-        0x28e450, 0x27c600, 0x2786d0, 0x2ac7d0, 0x28a240, 0x27f850, 0x292830, 0x2963c0
+    static const uint32_t generic_vts[8] = {
+        0x203c6c0U, 0x220af28U, 0x224c2a8U, 0x204e608U,
+        0x21e2360U, 0x22544c0U, 0x213c3f8U, 0x225e158U
     };
+    exe_base = 0;
+    cb_skip_init_classes_2128();
+    fa_cb_skip.elec_es_vtable = (uintptr_t)vtable;
+    fa_cb_skip.void_es_vtable = (uintptr_t)(vtable + 1);
     memset(b, 0, sizeof(b));
     b[0x11] = b[0x29] = b[0x1c0] = 1;
     *(void **)(b + 0xb8) = net;
     *(void **)(b + 0x98) = net;
     b[0x201] = 1;
-    for (unsigned i = 0; i < sizeof(generic)/sizeof(*generic); ++i) {
+    for (unsigned i = 0; i < 8; ++i) {
         uint8_t *p = b + 0x208;
-        OPT_CHECK(cb_try_skip(p, generic[i], 10));
-        net[0x28] = 2;
-        OPT_CHECK(!cb_try_skip(p, generic[i], 10));
-        net[0x28] = 0;
+        int kind = -1, recent = 0;
+        const uint8_t *rn = NULL, *gn = NULL;
+        uint64_t last = 0;
+        *(uintptr_t *)p = generic_vts[i];
+        OPT_CHECK(cb_skip_classify_item(p, 10, &kind, &rn, &gn, NULL, NULL, &recent, &last, NULL));
+        OPT_CHECK(rn == net && gn == NULL);
         b[0x1e0] = 1;
-        OPT_CHECK(!cb_try_skip(p, generic[i], 10));
+        OPT_CHECK(!cb_skip_classify_item(p, 10, &kind, &rn, &gn, NULL, NULL, &recent, &last, NULL));
         b[0x1e0] = 0;
-        b[0x160] = 9;
-        OPT_CHECK(!cb_try_skip(p, generic[i], 10));
-        b[0x160] = 0;
+        *(uint64_t *)(b + 0x160) = 9;
+        OPT_CHECK(!cb_skip_classify_item(p, 10, &kind, &rn, &gn, NULL, NULL, &recent, &last, NULL));
+        *(uint64_t *)(b + 0x160) = 0;
     }
-    OPT_CHECK(cb_try_skip(b + 0x168, 0x2887a0, 10));
-    OPT_CHECK(cb_try_skip(b + 0x178, 0x294dd0, 10));
-    OPT_CHECK(!cb_try_skip(b, 0, 10));
+    {
+        int kind = -1, recent = 0;
+        const uint8_t *rn = NULL, *gn = NULL;
+        uint64_t last = 0;
+        *(uintptr_t *)(b + 0x168) = 0x206c2f8U; // DISP
+        OPT_CHECK(cb_skip_classify_item(b + 0x168, 10, &kind, &rn, &gn, NULL, NULL, &recent, &last, NULL));
+        *(uintptr_t *)(b + 0x178) = 0x2051298U; // LOGI
+        OPT_CHECK(cb_skip_classify_item(b + 0x178, 10, &kind, &rn, &gn, NULL, NULL, &recent, &last, NULL));
+        OPT_CHECK(!cb_skip_classify_item(b, 10, &kind, &rn, &gn, NULL, NULL, &recent, &last, NULL));
+    }
     memset(b, 0, sizeof(b));
     *(void **)(b + 8) = ent;
     *(void **)(ent + 0x48) = proto;
     *(void **)(ent + 0xb8) = es;
     *(double *)(proto + 0x718) = 2;
     *(void **)es = vtable;
-    vtable[9] = (uintptr_t)test_consume;
     *(double *)(es + 32) = 9;
-    OPT_CHECK(cb_try_skip(b + 24, 0x286df0, 10));
-    OPT_CHECK(cb_try_skip(b + 24, 0x279230, 10));
-    b[0x2d8] = 1;
-    OPT_CHECK(!cb_try_skip(b + 24, 0x279230, 10));
-    OPT_CHECK(*(double *)(es + 32) == 5);
+    {
+        int kind = -1, recent = 0;
+        const uint8_t *rn = NULL, *gn = NULL;
+        double *eptr = NULL, usage = 0.0;
+        uint64_t last = 0;
+        *(uintptr_t *)(b + 24) = 0x223a210U; // DEC
+        OPT_CHECK(cb_skip_classify_item(b + 24, 10, &kind, &rn, &gn, &eptr, &usage, &recent, &last, NULL));
+        OPT_CHECK(eptr == (double *)(es + 32) && usage == 2.0);
+        *(uintptr_t *)(b + 24) = 0x21bafa8U; // ARI
+        OPT_CHECK(cb_skip_classify_item(b + 24, 10, &kind, &rn, &gn, &eptr, &usage, &recent, &last, NULL));
+        b[0x2d8] = 1;
+        OPT_CHECK(!cb_skip_classify_item(b + 24, 10, &kind, &rn, &gn, &eptr, &usage, &recent, &last, NULL));
+    }
     return 0;
 }
 

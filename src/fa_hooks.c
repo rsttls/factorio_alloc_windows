@@ -392,6 +392,7 @@ static void install_process_hooks(void) {
     }
     if (!fa_2128 && (cfg_chart_batch || cfg_ac_nurbs || cfg_ac_blend || cfg_eol_win || cfg_cb_skip)) fa_2128 = fa_match_2128();
     install_cbm_worker();
+    install_cb_skip_detours();
     install_en_detours();
     install_eol_opt_detours();
     install_radar_detour();

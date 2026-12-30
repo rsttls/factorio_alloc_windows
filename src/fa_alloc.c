@@ -86,7 +86,7 @@ static void ensure_init(void) {
         cfg_all_opt      = target_proc && env_flag("FA_ALL_OPT", env_flag("FA_OPT_ALL", preset_default)) > 0;
         cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? fa_default_cb_mode() : 0) : 0;
         cfg_cb_skip      = target_proc ? env_flag("FA_CB_SKIP",     cfg_all_opt ? 3 : 0) : 0;
-        if (cfg_cb_skip != 3) cfg_cb_skip = 0;
+        if (cfg_cb_skip < 0 || cfg_cb_skip > 3) cfg_cb_skip = 0;
         cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
         cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);
         cfg_cb_d1        = env_flag("FA_CB_D1",        16);
@@ -376,10 +376,9 @@ static void on_exit_stats(int is_process_exit) {
                 (unsigned long long)fa_atomic_load_u64(&chart_drained));
             write_stderr_sn(buf, sizeof(buf), n);
         }
-        if (cb_skip_active) {
-            n = snprintf(buf, sizeof(buf), "[FA-WIN] cbsk: skipped=%llu\n",
-                         (unsigned long long)fa_atomic_load_u64(&cb_skipped));
-            write_stderr_sn(buf, sizeof(buf), n);
+        if (cfg_cb_skip > 0) {
+            fa_cb_skip_format_stats(buf, sizeof(buf));
+            if (buf[0]) write_stderr_raw(buf, strlen(buf));
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
         if (buf[0]) write_stderr_raw(buf, strlen(buf));

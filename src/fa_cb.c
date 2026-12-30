@@ -103,15 +103,9 @@ FA_INLINE void cb_stage2(size_t slot, const CbPending *ring, const uint8_t *flag
     }
 }
 
-FA_INLINE void cb_invoke(cb_update_fn fn, void *p, uint64_t tick, void *out) {
-    if (cb_skip_active && cb_try_skip((uint8_t *)p, (uintptr_t)fn - exe_base, tick)) {
-        if (cfg_stats >= 2) fa_atomic_fetch_add_u64(&cb_skipped, 1);
-    } else fn(p, tick, out);
-}
-
 FA_INLINE void cb_dispatch(void *p, uint32_t vt_idx, uint64_t tick, void *out) {
     const cb_update_fn *vt = *(const cb_update_fn *const *)p;
-    cb_invoke(vt[vt_idx], p, tick, out);
+    vt[vt_idx](p, tick, out);
 }
 
 // Each installed worker has one compile-time body profile.
@@ -144,14 +138,14 @@ FA_INLINE void cb_prefetch_batch(void *const *items, size_t len, size_t d1, size
         fa_prefetch_t0(items[k + d1]);
         cb_stage1((uint8_t *)items[k + d2], (k + d2) & mask, ring, flags, last, cache, layout, profile, write_state);
         cb_stage2((k + d3) & mask, ring, flags, layout);
-        cb_invoke(ring[k & mask].fn, items[k], map_tick, mt_out);
+        ring[k & mask].fn(items[k], map_tick, mt_out);
     }
     for (size_t k = steady_end; k < len; k++) {
         if (k + d2 < len) {
             cb_stage1((uint8_t *)items[k + d2], (k + d2) & mask, ring, flags, last, cache, layout, profile, write_state);
         }
         if (k + d3 < len) cb_stage2((k + d3) & mask, ring, flags, layout);
-        cb_invoke(ring[k & mask].fn, items[k], map_tick, mt_out);
+        ring[k & mask].fn(items[k], map_tick, mt_out);
     }
 }
 
@@ -175,10 +169,164 @@ FA_INLINE void fa_cbm_update_impl(void *cbm_ptr, uint32_t worker_idx, CbProfile 
     CbVtEntry *cache = cb_vt_cache;
     CbVtEntry last = { 0, NULL, 0, 0, 0 };
 
+    int skip_mode = cb_skip_active ? cb_skip.active_tick : 0;
+    const int do_comb_drain = (skip_mode == 1 || skip_mode == 3) && (cb_skip.n_comb > 0U);
+    if (skip_mode == 3) {
+        begin = cb_skip.run_ptr;
+        count = (size_t)cb_skip.n_run;
+        skip_mode = 0;
+    }
+
+    if (FA_UNLIKELY(skip_mode == 1)) {
+        const size_t n_alw = (size_t)cb_skip.n_always;
+        const size_t n_wok = (size_t)cb_skip.n_woken;
+        const size_t total = n_alw + n_wok;
+        void *const *alw = cb_skip.always_items;
+        void *const *wok = cb_skip.woken_items;
+        for (;;) {
+            size_t start = (size_t)fa_atomic_fetch_add_u64(atomic_idx, batch);
+            if (start >= total) {
+                finish_fn(mt_out, start);
+                if (FA_UNLIKELY(do_comb_drain)) cb_skip_drain_combinators();
+                return;
+            }
+            size_t len = total - start;
+            if (len > batch) len = batch;
+            if (start + len <= n_alw) {
+                void *const *items = alw + start;
+                if (profile == CB_BATCH_ONLY || len <= d1) {
+                    for (size_t k = 0; k < len; k++) cb_dispatch(items[k], layout.vt_idx, map_tick, mt_out);
+                } else {
+                    cb_prefetch_batch(items, len, d1, d2, d3, &last, cache, &layout, map_tick, mt_out, profile, write_state);
+                }
+            } else if (start >= n_alw) {
+                void *const *items = wok + (start - n_alw);
+                if (profile == CB_BATCH_ONLY || len <= d1) {
+                    for (size_t k = 0; k < len; k++) cb_dispatch(items[k], layout.vt_idx, map_tick, mt_out);
+                } else {
+                    cb_prefetch_batch(items, len, d1, d2, d3, &last, cache, &layout, map_tick, mt_out, profile, write_state);
+                }
+            } else {
+                size_t len_a = n_alw - start;
+                size_t len_w = len - len_a;
+                void *const *items_a = alw + start;
+                if (profile == CB_BATCH_ONLY || len_a <= d1) {
+                    for (size_t k = 0; k < len_a; k++) cb_dispatch(items_a[k], layout.vt_idx, map_tick, mt_out);
+                } else {
+                    cb_prefetch_batch(items_a, len_a, d1, d2, d3, &last, cache, &layout, map_tick, mt_out, profile, write_state);
+                }
+                if (profile == CB_BATCH_ONLY || len_w <= d1) {
+                    for (size_t k = 0; k < len_w; k++) cb_dispatch(wok[k], layout.vt_idx, map_tick, mt_out);
+                } else {
+                    cb_prefetch_batch(wok, len_w, d1, d2, d3, &last, cache, &layout, map_tick, mt_out, profile, write_state);
+                }
+            }
+            finish_fn(mt_out, start);
+        }
+    }
+
+    if (FA_UNLIKELY(skip_mode == 2)) {
+        CbSkipWorkerStats *sks = &cb_skip_wstats[worker_idx < 64U ? worker_idx : 63U];
+        const uint8_t *sf = cb_skip.skip_flags;
+        const uint8_t *sk = cb_skip.skip_kind;
+        for (;;) {
+            size_t start = (size_t)fa_atomic_fetch_add_u64(atomic_idx, batch);
+            if (start >= count) {
+                finish_fn(mt_out, start);
+                return;
+            }
+            size_t len = count - start;
+            if (len > batch) len = batch;
+            for (size_t k = 0; k < len; k++) {
+                void *item = begin[start + k];
+                uint8_t fl = sf ? sf[start + k] : 0U;
+                if (fl == 1U) {
+                    uint8_t kind = sk ? sk[start + k] : CB_KIND_INS;
+                    const FaCbSkipClassInfo *ci = &fa_cb_skip.classes[kind];
+                    uint32_t osz = ci->obj_size;
+                    if (ci->valid && osz > 0U && osz <= 1024U) {
+                        uint8_t *base = (uint8_t *)item + ci->delta;
+                        uint8_t snap[1024];
+                        memcpy(snap, base, osz);
+                        double *eptr = NULL;
+                        double exp_e = 0.0;
+                        if ((kind == CB_KIND_DEC || kind == CB_KIND_ARI) && fa_cb_skip.es_valid) {
+                            const uint8_t *ent = cb_skip_ld_ptr(base + 0x8);
+                            if (ent) {
+                                const uint8_t *proto = cb_skip_ld_ptr(ent + 0x48);
+                                const uint8_t *es    = cb_skip_ld_ptr(ent + 0xb8);
+                                if (proto && es && *(const uintptr_t *)es == fa_cb_skip.elec_es_vtable) {
+                                    eptr = (double *)(uintptr_t)(es + 0x20);
+                                    double usage = 0.0;
+                                    memcpy(&usage, proto + 0x718, 8);
+                                    double cur_e = *eptr;
+                                    double next_e = cur_e - usage;
+                                    exp_e = (next_e >= 0.0) ? next_e : cur_e;
+                                }
+                            }
+                        }
+                        const void *mt_end_before = *(const void *const *)((const uint8_t *)mt_out + 8);
+                        uint64_t t0 = fa_rdtsc();
+                        cb_dispatch(item, layout.vt_idx, map_tick, mt_out);
+                        sks->total_skipped_cyc += fa_rdtsc() - t0;
+                        const void *mt_end_after = *(const void *const *)((const uint8_t *)mt_out + 8);
+                        sks->shadow_checked++;
+                        int mt_diff = (mt_end_after != mt_end_before);
+                        int es_diff = (eptr != NULL) && (memcmp(&exp_e, eptr, 8) != 0);
+                        int obj_diff = (memcmp(snap, base, osz) != 0);
+                        if (mt_diff || es_diff || obj_diff) {
+                            if (sks->shadow_mismatch == 0U) {
+                                uint32_t off = es_diff ? 0xeeeeU : osz;
+                                if (!es_diff && obj_diff) {
+                                    for (uint32_t j = 0; j < osz; j++) {
+                                        if (snap[j] != base[j]) { off = j; break; }
+                                    }
+                                }
+                                sks->first_mm_kind = kind;
+                                sks->first_mm_off  = off;
+                                sks->first_mm_mt   = (uint32_t)mt_diff;
+                            }
+                            sks->shadow_mismatch++;
+                        }
+                    } else {
+                        cb_dispatch(item, layout.vt_idx, map_tick, mt_out);
+                    }
+                } else if (fl == 2U) {
+                    uint64_t t0 = fa_rdtsc();
+                    cb_dispatch(item, layout.vt_idx, map_tick, mt_out);
+                    sks->total_woken_cyc += fa_rdtsc() - t0;
+                } else {
+                    const uintptr_t *vt = *(const uintptr_t *const *)item;
+                    uintptr_t fn = vt[layout.vt_idx];
+                    uint64_t t0 = fa_rdtsc();
+                    cb_dispatch(item, layout.vt_idx, map_tick, mt_out);
+                    uint64_t dt = fa_rdtsc() - t0;
+                    sks->total_always_cyc += dt;
+                    uint32_t j = 0;
+                    for (; j < sks->cls_count; j++) {
+                        if (sks->cls[j].fn_addr == fn) {
+                            sks->cls[j].count++;
+                            sks->cls[j].cyc += dt;
+                            break;
+                        }
+                    }
+                    if (j == sks->cls_count && sks->cls_count < FA_CB_SKIP_MAX_DIAG) {
+                        sks->cls[sks->cls_count].fn_addr = fn;
+                        sks->cls[sks->cls_count].count   = 1ULL;
+                        sks->cls[sks->cls_count].cyc     = dt;
+                        sks->cls_count++;
+                    }
+                }
+            }
+            finish_fn(mt_out, start);
+        }
+    }
+
     for (;;) {
         size_t start = (size_t)fa_atomic_fetch_add_u64(atomic_idx, batch);
         if (start >= count) {
             finish_fn(mt_out, start);
+            if (FA_UNLIKELY(do_comb_drain)) cb_skip_drain_combinators();
             return;
         }
         size_t len = count - start;
@@ -226,7 +374,6 @@ static void install_cbm_worker(void) {
         patch_iat_entry((void **)found.slot, (void *)(uintptr_t)update, NULL);
         if (*found.slot == (uintptr_t)update) {
             cb_write_active  = (update == fa_cbm_update_full_nta_write);
-            cb_skip_active = cfg_cb_skip == 3 && fa_2128 && found.vt_idx == 1;
             cb_detour_active = 1;
             return;
         }
