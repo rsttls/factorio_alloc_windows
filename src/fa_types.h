@@ -496,6 +496,9 @@ static int               cfg_eol_mask     = 0;
 static int               cfg_radar_opt    = 0;
 static int               cfg_radar_scan   = 0;
 static int               cfg_stats        = 0;
+static int               cfg_stats_log    = 0;
+#define FA_STATS_ANY    (cfg_stats > 0 || cfg_stats_log)
+#define FA_STATS_DETAIL (cfg_stats >= 2 || cfg_stats_log)
 static volatile int32_t  init_state       = 0;
 static volatile int32_t  main_thread_claimed = 0;
 static HMODULE           self_hmod        = NULL;

@@ -29,7 +29,7 @@ static size_t ac_rows(const uint8_t *blend, size_t n, const uint8_t *properties)
     size_t k = a < b ? a : b;
     if (!k) k = 1;
     if (k >= n || (k > 1 && !fa_read_u32(properties + 8))) return n;
-    if (cfg_stats >= 2) fa_atomic_fetch_add_u64(&ac_rows_saved, n - k);
+    if (FA_STATS_DETAIL) fa_atomic_fetch_add_u64(&ac_rows_saved, n - k);
     return k;
 }
 
@@ -136,7 +136,7 @@ static int ac_interpolate(const void *curve, float t, AcnPoint out[2]) {
     int n = fa_acn_prepare(&in);
     if (!fa_acn_sample((const AcnPoint *)in.points, (const float *)in.knots,
                        n, t, out, out + 1)) return 0;
-    if (cfg_stats >= 2) fa_atomic_fetch_add_u64(&ac_samples, 1);
+    if (FA_STATS_DETAIL) fa_atomic_fetch_add_u64(&ac_samples, 1);
     return 1;
 }
 

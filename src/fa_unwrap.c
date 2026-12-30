@@ -232,7 +232,7 @@ FA_INLINE int32_t lookup_wrapper_delta(uintptr_t pc, int is_heap_direct) {
         if (entry == 0) break;
     }
 
-    if (FA_UNLIKELY(cfg_stats)) {
+    if (FA_UNLIKELY(FA_STATS_ANY)) {
         fa_atomic_fetch_add_u32(&stat_wrap_misses, 1U);
     }
     int32_t d = 0;

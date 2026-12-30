@@ -27,6 +27,7 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 | `FA_FORCE_INIT` | `0` | Initialize the allocator and hook imports in another program. See [process detection](#process-detection). |
 | `FA_INHERIT_STATS` | `0` | Keep `FA_STATS` set for child processes (`0` clears `FA_STATS` after init so child tools stay quiet). |
 | `FA_STATS` | `0` | `1` prints 1 GiB/2 MiB/4 KiB backing, `meta` usage, `wrap-misses`, flags, and the top 25 arenas (with PE RVAs) to `stderr` and `OutputDebugStringA` on exit. `2` shows up to 128 arenas with a peak of at least four pool pages. |
+| `FA_STATS_LOG` | `1` Factorio, `0` other | Automatically writes the `FA_STATS=2` report on exit to `%TEMP%\falloc\falloc_YYYYMMDD_HHMMSS_pid<PID>.log` and updates `%TEMP%\falloc\latest.log`. Set to `0` to disable file logging. |
 
 ### Allocation layout
 

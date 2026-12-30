@@ -154,7 +154,7 @@ static void __cdecl chart_submit_batch(uint8_t *chart, const uint8_t *it) {
             }
         }
     }
-    if (cfg_stats >= 2) {
+    if (FA_STATS_DETAIL) {
         fa_atomic_fetch_add_u64(&chart_submitted, c_app);
         fa_atomic_fetch_add_u64(&chart_dups, c_dup);
         fa_atomic_fetch_add_u64(&chart_native, c_nat);
@@ -200,7 +200,7 @@ static void __cdecl chart_drain(uint8_t *chart, const uint8_t *surface, uint8_t 
         q->head += out;
         if (q->head >= q->cap) q->head -= q->cap;
         q->size -= out;
-        if (cfg_stats >= 2) fa_atomic_fetch_add_u64(&chart_drained, out);
+        if (FA_STATS_DETAIL) fa_atomic_fetch_add_u64(&chart_drained, out);
     }
 }
 

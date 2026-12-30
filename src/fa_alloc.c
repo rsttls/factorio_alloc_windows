@@ -118,6 +118,7 @@ static void ensure_init(void) {
         cfg_chart_batch = target_proc ? env_flag("FA_CHART_BATCH", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_chart_batch != 1) cfg_chart_batch = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
+        cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
         if (cfg_cb_opt < 0 || cfg_cb_opt > 3) cfg_cb_opt = 0;
         if (cfg_en_opt < 0 || cfg_en_opt > 3) cfg_en_opt = 0;
@@ -290,13 +291,118 @@ static void ensure_init(void) {
         fa_atomic_store_i32(&init_state, 2);
 
         int cfg_inherit_stats = env_flag("FA_INHERIT_STATS", 0);
-        if (target_proc && cfg_stats && !cfg_inherit_stats) {
-            SetEnvironmentVariableA("FA_STATS", NULL);
+        if (target_proc && !cfg_inherit_stats) {
+            if (cfg_stats) SetEnvironmentVariableA("FA_STATS", NULL);
+            if (GetEnvironmentVariableA("FA_STATS_LOG", NULL, 0) > 0) {
+                SetEnvironmentVariableA("FA_STATS_LOG", NULL);
+            }
         }
     } else {
         while (fa_atomic_load_i32(&init_state) != 2) {
             FA_PAUSE();
         }
+    }
+}
+
+static int fa_append_ascii_to_w(WCHAR *dst, size_t cap, size_t *io_len, const char *src) {
+    size_t len = *io_len;
+    while (*src) {
+        if (len + 1U >= cap) return 0;
+        dst[len++] = (WCHAR)(unsigned char)*src++;
+    }
+    dst[len] = L'\0';
+    *io_len = len;
+    return 1;
+}
+
+static HANDLE fa_open_stats_log(WCHAR *log_path, size_t log_cap,
+                                WCHAR *latest_path, size_t latest_cap,
+                                SYSTEMTIME *out_st) {
+    WCHAR dir[MAX_PATH + 32];
+    GetLocalTime(out_st);
+    DWORD tn = GetTempPathW(MAX_PATH, dir);
+    if (tn == 0 || tn >= MAX_PATH) return INVALID_HANDLE_VALUE;
+    size_t dlen = (size_t)tn;
+    if (dlen > 0 && dir[dlen - 1] != L'\\' && dir[dlen - 1] != L'/') {
+        if (dlen + 1U >= sizeof(dir) / sizeof(dir[0])) return INVALID_HANDLE_VALUE;
+        dir[dlen++] = L'\\';
+        dir[dlen] = L'\0';
+    }
+    if (!fa_append_ascii_to_w(dir, sizeof(dir) / sizeof(dir[0]), &dlen, "falloc")) {
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return INVALID_HANDLE_VALUE;
+    }
+    if (dlen >= log_cap || dlen >= latest_cap) return INVALID_HANDLE_VALUE;
+    memcpy(log_path, dir, (dlen + 1U) * sizeof(WCHAR));
+    memcpy(latest_path, dir, (dlen + 1U) * sizeof(WCHAR));
+
+    char fname[96];
+    int fn = snprintf(fname, sizeof(fname),
+                      "\\falloc_%04u%02u%02u_%02u%02u%02u_pid%lu.log",
+                      (unsigned)out_st->wYear, (unsigned)out_st->wMonth, (unsigned)out_st->wDay,
+                      (unsigned)out_st->wHour, (unsigned)out_st->wMinute, (unsigned)out_st->wSecond,
+                      (unsigned long)GetCurrentProcessId());
+    if (fn <= 0 || (size_t)fn >= sizeof(fname)) return INVALID_HANDLE_VALUE;
+
+    size_t plen = dlen, llen = dlen;
+    if (!fa_append_ascii_to_w(log_path, log_cap, &plen, fname) ||
+        !fa_append_ascii_to_w(latest_path, latest_cap, &llen, "\\latest.log")) {
+        return INVALID_HANDLE_VALUE;
+    }
+    return CreateFileW(log_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static void fa_emit_stats_raw(HANDLE hLog, int to_stderr, const char *s, size_t len) {
+    if (to_stderr) write_stderr_raw(s, len);
+    if (hLog != INVALID_HANDLE_VALUE && len > 0) {
+        DWORD written = 0;
+        WriteFile(hLog, s, (DWORD)len, &written, NULL);
+    }
+}
+
+static void fa_emit_stats_sn(HANDLE hLog, int to_stderr, const char *buf, size_t cap, int n) {
+    if (n <= 0) return;
+    fa_emit_stats_raw(hLog, to_stderr, buf, (size_t)n < cap ? (size_t)n : cap - 1U);
+}
+
+static void fa_emit_top_arenas(HANDLE hLog, int to_stderr, int detail, uint16_t na) {
+    int max_show = detail ? 128 : 25;
+    uint16_t top[128];
+    int top_n = 0;
+    for (uint16_t a = 0; a < na; a++) {
+        uint32_t pk_pages = fa_atomic_load_u32(&arenas[a].peak_pages);
+        if (pk_pages == 0) continue;
+        if (detail && pk_pages < 4U) continue;
+        int ins;
+        if (top_n == max_show) {
+            if (pk_pages <= fa_atomic_load_u32(&arenas[top[max_show - 1]].peak_pages)) continue;
+            ins = max_show - 1;
+        } else {
+            ins = top_n++;
+        }
+        while (ins > 0 && pk_pages > fa_atomic_load_u32(&arenas[top[ins - 1]].peak_pages)) {
+            top[ins] = top[ins - 1];
+            ins--;
+        }
+        top[ins] = a;
+    }
+    char buf[256];
+    for (int i = 0; i < top_n; i++) {
+        Arena *a = &arenas[top[i]];
+        double pk_mib   = (double)fa_atomic_load_u32(&a->peak_pages) * 0.0625;
+        double live_mib = (double)fa_atomic_load_u32(&a->live_pages) * 0.0625;
+        uint64_t rel_pc = (uint64_t)a->caller_pc;
+        if (exe_base && rel_pc >= (uint64_t)exe_base && rel_pc < (uint64_t)exe_base + (uint64_t)exe_image_size) {
+            rel_pc -= (uint64_t)exe_base;
+        }
+        int n = snprintf(buf, sizeof(buf),
+            "  #%2d slot=%5u B | peak=%6.1f MiB (end=%5.1f MiB) | %s rva=0x%" PRIx64 "\n",
+            i + 1, (unsigned)a->slot_size, pk_mib, live_mib,
+            a->is_nursery ? "nursery" : "dedic  ", rel_pc);
+        fa_emit_stats_sn(hLog, to_stderr, buf, sizeof(buf), n);
     }
 }
 
@@ -307,7 +413,41 @@ static void on_exit_stats(int is_process_exit) {
         wtls_flush_thread(tls_wtls_ptr);
     }
     if (!is_process_exit) en_sp_thread_detach();
-    if (!cfg_stats) return;
+    if (fa_atomic_load_i32(&init_state) != 2) return;
+    if (!cfg_stats && !cfg_stats_log) return;
+
+    HANDLE hLog = INVALID_HANDLE_VALUE;
+    WCHAR log_path[MAX_PATH + 64];
+    WCHAR latest_path[MAX_PATH + 64];
+    SYSTEMTIME st;
+    if (cfg_stats_log) {
+        hLog = fa_open_stats_log(log_path, sizeof(log_path) / sizeof(log_path[0]),
+                                 latest_path, sizeof(latest_path) / sizeof(latest_path[0]),
+                                 &st);
+    }
+    if (!cfg_stats && hLog == INVALID_HANDLE_VALUE) return;
+
+    int to_stderr = (cfg_stats > 0);
+    int detail_stderr = (cfg_stats >= 2);
+    char buf[2048];
+
+    if (hLog != INVALID_HANDLE_VALUE) {
+        char exe_path[MAX_PATH];
+        DWORD en = GetModuleFileNameA(NULL, exe_path, (DWORD)sizeof(exe_path));
+        if (en == 0 || en >= sizeof(exe_path)) {
+            exe_path[0] = '?';
+            exe_path[1] = '\0';
+        }
+        const char *build = (fa_2128 == FA_2128_STANDALONE) ? "2.1.28-standalone"
+                          : (fa_2128 == FA_2128_STEAM)      ? "2.1.28-steam"
+                          :                                   "generic";
+        int hn = snprintf(buf, sizeof(buf),
+            "[FA-WIN] log: %04u-%02u-%02u %02u:%02u:%02u | pid=%lu | build=%s | exe=%s\n",
+            (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+            (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+            (unsigned long)GetCurrentProcessId(), build, exe_path);
+        fa_emit_stats_sn(hLog, 0, buf, sizeof(buf), hn);
+    }
 
     uint64_t h1g = fa_atomic_load_u64(&pool_huge_1g_bytes);
     uint64_t l2m = fa_atomic_load_u64(&pool_large_2m_bytes);
@@ -319,7 +459,6 @@ static void on_exit_stats(int is_process_exit) {
     uint64_t mb = fa_atomic_load_u64(&meta_bump);
     uint16_t na = fa_atomic_load_u16(&next_arena);
 
-    char buf[1024];
     int n = snprintf(buf, sizeof(buf),
         "\n[FA-WIN] 1GiB HugePages: %.2f GiB | 2MiB LargePages: %.2f GiB | 4KiB committed: %.2f GiB / %.1f GiB virtual\n"
         "[FA-WIN] peak-live: %.1f MiB | high-water: %.1f MiB | meta: %.1f MiB | arenas: %u/%u | wrap-misses: %u | "
@@ -339,7 +478,14 @@ static void on_exit_stats(int is_process_exit) {
         cfg_sym, func_arena_table ? (unsigned)exe_func_count : 0U, cfg_trim,
         cfg_cb_opt, cfg_cb_batch, cfg_cb_d1, cfg_cb_d2, cfg_cb_d3, cb_detour_active,
         cb_write_active, (unsigned)fa_cbm.goocb_state_off);
-    write_stderr_sn(buf, sizeof(buf), n);
+    if (n > 0) {
+        size_t slen = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1U;
+        if (to_stderr) write_stderr_raw(buf, slen);
+        if (hLog != INVALID_HANDLE_VALUE && slen > 1U) {
+            DWORD written = 0;
+            WriteFile(hLog, buf + 1, (DWORD)(slen - 1U), &written, NULL);
+        }
+    }
     if (cfg_cb_opt && fa_cbm.valid) {
         n = snprintf(buf, sizeof(buf),
             "[FA-WIN] cbm:beg=0x%x,end=0x%x,tk=0x%x,mt=0x%x/0x%x,atm=0x%x,vt=%u,goocb=%d(0x%x/0x%x)\n",
@@ -347,10 +493,10 @@ static void on_exit_stats(int is_process_exit) {
             (unsigned)fa_cbm.mt_out_off, (unsigned)fa_cbm.mt_stride, (unsigned)fa_cbm.atomic_off,
             (unsigned)fa_cbm.vt_idx, (int)fa_cbm.goocb_delta,
             (unsigned)fa_cbm.goocb_red_off, (unsigned)fa_cbm.goocb_grn_off);
-        write_stderr_sn(buf, sizeof(buf), n);
+        fa_emit_stats_sn(hLog, to_stderr, buf, sizeof(buf), n);
     } else if (cfg_cb_opt) {
         n = snprintf(buf, sizeof(buf), "[FA-WIN] cbm:off\n");
-        write_stderr_sn(buf, sizeof(buf), n);
+        fa_emit_stats_sn(hLog, to_stderr, buf, sizeof(buf), n);
     }
     n = snprintf(buf, sizeof(buf),
         "[FA-WIN] opts: all=%d en=%d(on=%d) ensp=%d(on=%d,th=%d) enw=%d(on=%d,min=%d) "
@@ -365,8 +511,8 @@ static void on_exit_stats(int is_process_exit) {
         cfg_eol_win, eol_win_active, cfg_ac_blend, ac_blend_active,
         cfg_ac_nurbs, ac_nurbs_active, cfg_chart_batch, chart_batch_active,
         cfg_cb_skip, cb_skip_active);
-    write_stderr_sn(buf, sizeof(buf), n);
-    if (cfg_stats >= 2) {
+    fa_emit_stats_sn(hLog, to_stderr, buf, sizeof(buf), n);
+    if (cfg_stats >= 2 || hLog != INVALID_HANDLE_VALUE) {
         if (ac_blend_active || ac_nurbs_active || chart_batch_active) {
             n = snprintf(buf, sizeof(buf),
                 "[FA-WIN] acb: rows_saved=%llu acn: samples=%llu chart: submitted=%llu drained=%llu\n",
@@ -374,55 +520,32 @@ static void on_exit_stats(int is_process_exit) {
                 (unsigned long long)fa_atomic_load_u64(&ac_samples),
                 (unsigned long long)fa_atomic_load_u64(&chart_submitted),
                 (unsigned long long)fa_atomic_load_u64(&chart_drained));
-            write_stderr_sn(buf, sizeof(buf), n);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         if (cfg_cb_skip > 0) {
             fa_cb_skip_format_stats(buf, sizeof(buf));
-            if (buf[0]) write_stderr_raw(buf, strlen(buf));
+            if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
-        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         fa_en_window_format_stats(buf, sizeof(buf));
-        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         fa_radar_format_stats(buf, sizeof(buf));
-        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         fa_radar_scan_format_stats(buf, sizeof(buf));
-        if (buf[0]) write_stderr_raw(buf, strlen(buf));
+        if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
     }
 
-    int max_show = (cfg_stats >= 2) ? 128 : 25;
-    uint16_t top[128];
-    int top_n = 0;
-    for (uint16_t a = 0; a < na; a++) {
-        uint32_t pk_pages = fa_atomic_load_u32(&arenas[a].peak_pages);
-        if (pk_pages == 0) continue;
-        if (cfg_stats >= 2 && pk_pages < 4U) continue;
-        int ins;
-        if (top_n == max_show) {
-            if (pk_pages <= fa_atomic_load_u32(&arenas[top[max_show - 1]].peak_pages)) continue;
-            ins = max_show - 1;
-        } else {
-            ins = top_n++;
-        }
-        while (ins > 0 && pk_pages > fa_atomic_load_u32(&arenas[top[ins - 1]].peak_pages)) {
-            top[ins] = top[ins - 1];
-            ins--;
-        }
-        top[ins] = a;
+    if (cfg_stats >= 2 && hLog != INVALID_HANDLE_VALUE) {
+        fa_emit_top_arenas(hLog, 1, 1, na);
+    } else {
+        if (to_stderr) fa_emit_top_arenas(INVALID_HANDLE_VALUE, 1, detail_stderr, na);
+        if (hLog != INVALID_HANDLE_VALUE) fa_emit_top_arenas(hLog, 0, 1, na);
     }
-    for (int i = 0; i < top_n; i++) {
-        Arena *a = &arenas[top[i]];
-        double pk_mib   = (double)fa_atomic_load_u32(&a->peak_pages) * 0.0625;
-        double live_mib = (double)fa_atomic_load_u32(&a->live_pages) * 0.0625;
-        uint64_t rel_pc = (uint64_t)a->caller_pc;
-        if (exe_base && rel_pc >= (uint64_t)exe_base && rel_pc < (uint64_t)exe_base + (uint64_t)exe_image_size) {
-            rel_pc -= (uint64_t)exe_base;
-        }
-        n = snprintf(buf, sizeof(buf),
-            "  #%2d slot=%5u B | peak=%6.1f MiB (end=%5.1f MiB) | %s rva=0x%" PRIx64 "\n",
-            i + 1, (unsigned)a->slot_size, pk_mib, live_mib,
-            a->is_nursery ? "nursery" : "dedic  ", rel_pc);
-        write_stderr_sn(buf, sizeof(buf), n);
+
+    if (hLog != INVALID_HANDLE_VALUE) {
+        CloseHandle(hLog);
+        CopyFileW(log_path, latest_path, FALSE);
     }
 }
 

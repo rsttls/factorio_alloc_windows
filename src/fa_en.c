@@ -69,6 +69,7 @@ double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
     uint8_t *p   = *(uint8_t **)(g + sb_off);
     uint8_t *end = *(uint8_t **)(g + se_off);
     double sum   = 0.0;
+    uint64_t loc_gd = 0, loc_gd_zero = 0;
 
     const __m256d vdrain = _mm256_set1_pd(drain);
     const __m256d vzero  = _mm256_setzero_pd();
@@ -95,14 +96,9 @@ double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
             __m256d vd  = _mm256_sub_pd(vbsz, vt2);
             if (zero_skip) {
                 if (_mm256_testz_si256(_mm256_castpd_si256(vd), _mm256_castpd_si256(vd))) {
-                    if (cfg_stats >= 2) {
-                        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_blocks, 1ULL);
-                        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_zero_blocks, 1ULL);
-                    }
+                    if (FA_STATS_DETAIL) { loc_gd++; loc_gd_zero++; }
                 } else {
-                    if (cfg_stats >= 2) {
-                        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_blocks, 1ULL);
-                    }
+                    if (FA_STATS_DETAIL) { loc_gd++; }
                     double d[4];
                     _mm256_storeu_pd(d, vd);
                     sum = (((sum + d[0]) + d[1]) + d[2]) + d[3];
@@ -142,14 +138,9 @@ double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
             __m256d vd  = _mm256_min_pd(_mm256_sub_pd(vbsz, vt2), vlimit);
             if (zero_skip) {
                 if (_mm256_testz_si256(_mm256_castpd_si256(vd), _mm256_castpd_si256(vd))) {
-                    if (cfg_stats >= 2) {
-                        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_blocks, 1ULL);
-                        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_zero_blocks, 1ULL);
-                    }
+                    if (FA_STATS_DETAIL) { loc_gd++; loc_gd_zero++; }
                 } else {
-                    if (cfg_stats >= 2) {
-                        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_blocks, 1ULL);
-                    }
+                    if (FA_STATS_DETAIL) { loc_gd++; }
                     double d[4];
                     _mm256_storeu_pd(d, vd);
                     sum = (((sum + d[0]) + d[1]) + d[2]) + d[3];
@@ -172,6 +163,10 @@ double fa_esg_getdemand_impl(void *g_ptr, int zero_skip, int do_pf) {
         }
     }
 
+    if (FA_UNLIKELY(loc_gd)) {
+        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_blocks, loc_gd);
+        if (loc_gd_zero) fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_gd_zero_blocks, loc_gd_zero);
+    }
     *(double *)(g + dt_off) = sum;
     return sum;
 }
@@ -187,18 +182,14 @@ void fa_esg_ud_store_if_changed(uint8_t *p, uint32_t buf_off, double old_b, doub
 }
 
 FA_AVX2_INLINE
-void fa_esg_ud_condstore_4(uint8_t *p, uint32_t buf_off, __m256d vold, __m256d vnew) {
+void fa_esg_ud_condstore_4(uint8_t *p, uint32_t buf_off, __m256d vold, __m256d vnew,
+                           uint64_t *loc_ud, uint64_t *loc_skip) {
     __m256i diff = _mm256_xor_si256(_mm256_castpd_si256(vold), _mm256_castpd_si256(vnew));
     if (_mm256_testz_si256(diff, diff)) {
-        if (cfg_stats >= 2) {
-            fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_ud_blocks, 1ULL);
-            fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_ud_skip_blocks, 1ULL);
-        }
+        if (FA_STATS_DETAIL) { (*loc_ud)++; (*loc_skip)++; }
         return;
     }
-    if (cfg_stats >= 2) {
-        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_ud_blocks, 1ULL);
-    }
+    if (FA_STATS_DETAIL) { (*loc_ud)++; }
     double nb[4], ob[4];
     _mm256_storeu_pd(ob, vold);
     _mm256_storeu_pd(nb, vnew);
@@ -246,6 +237,7 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
 
     const int is_dbl_max = fa_en_is_dbl_max(limit);
     const int is_fac_one = fa_en_is_one(factor);
+    uint64_t loc_ud = 0, loc_ud_skip = 0;
     const __m256d vdrain  = _mm256_set1_pd(drain);
     const __m256d vzero   = _mm256_setzero_pd();
     const __m256d vlimit  = _mm256_set1_pd(limit);
@@ -271,7 +263,7 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
                 __m256d a13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(p1), p3, 1);
                 __m256d vbuf = _mm256_unpacklo_pd(a02, a13);
                 __m256d vbsz = _mm256_unpackhi_pd(a02, a13);
-                fa_esg_ud_condstore_4(p, buf_off, vbuf, vbsz);
+                fa_esg_ud_condstore_4(p, buf_off, vbuf, vbsz, &loc_ud, &loc_ud_skip);
                 p += 192;
             }
             while (p < end) {
@@ -301,7 +293,7 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
             __m256d vt3  = _mm256_add_pd(vt2, vlimit);
             __m256d vnew = _mm256_min_pd(vbsz, vt3);
             if (skip_eq) {
-                fa_esg_ud_condstore_4(p, buf_off, vbuf, vnew);
+                fa_esg_ud_condstore_4(p, buf_off, vbuf, vnew, &loc_ud, &loc_ud_skip);
             } else {
                 double nb[4];
                 _mm256_storeu_pd(nb, vnew);
@@ -345,7 +337,7 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
             __m256d vt5  = _mm256_add_pd(vt4, vt2);
             __m256d vnew = _mm256_min_pd(vbsz, vt5);
             if (skip_eq) {
-                fa_esg_ud_condstore_4(p, buf_off, vbuf, vnew);
+                fa_esg_ud_condstore_4(p, buf_off, vbuf, vnew, &loc_ud, &loc_ud_skip);
             } else {
                 double nb[4];
                 _mm256_storeu_pd(nb, vnew);
@@ -391,7 +383,7 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
             __m256d vt5  = _mm256_add_pd(vt4, vt2);
             __m256d vnew = _mm256_min_pd(vbsz, vt5);
             if (skip_eq) {
-                fa_esg_ud_condstore_4(p, buf_off, vbuf, vnew);
+                fa_esg_ud_condstore_4(p, buf_off, vbuf, vnew, &loc_ud, &loc_ud_skip);
             } else {
                 double nb[4];
                 _mm256_storeu_pd(nb, vnew);
@@ -417,6 +409,10 @@ void fa_esg_usedemand_impl(void *g_ptr, double factor, void *stats_ptr, int skip
         }
     }
 
+    if (FA_UNLIKELY(loc_ud)) {
+        fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_ud_blocks, loc_ud);
+        if (loc_ud_skip) fa_simd_atomic_fetch_add_u64_relaxed(&en_stat_ud_skip_blocks, loc_ud_skip);
+    }
     *(g + da_off) = 1;
     en_record_usage(g, factor, stats_ptr);
 }
@@ -1287,7 +1283,7 @@ static void __cdecl fa_enm_update_wrap(void *mgr, uint32_t tick) {
         ctx->win_cur_mgr    = NULL;
         ctx->win_active_cnt = 0U;
         ctx->win_skip_cnt   = 0U;
-        if (cfg_stats >= 2 && ctx->pending_live > 0U) {
+        if (FA_STATS_DETAIL && ctx->pending_live > 0U) {
             fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_unconsumed, (uint64_t)ctx->pending_live);
         }
         en_sp_reset_table(ctx);
@@ -1356,17 +1352,17 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
     if (factor <= 1e-9) return;
     uint8_t *g = (uint8_t *)g_ptr;
     if (*(g + fa_en.var_buf_off) != 0) {
-        if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_varbuf, 1ULL);
+        if (FA_STATS_DETAIL) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_varbuf, 1ULL);
         en_orig_usedemand(g_ptr, factor, stats_ptr);
         return;
     }
     if (!fa_en_is_one(factor)) {
-        if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_factor_lt1, 1ULL);
+        if (FA_STATS_DETAIL) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_factor_lt1, 1ULL);
         fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
         return;
     }
     if (!found) {
-        if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_not_found, 1ULL);
+        if (FA_STATS_DETAIL) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_not_found, 1ULL);
         fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
         return;
     }
@@ -1380,12 +1376,12 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
     memcpy(&lb, &limit, 8);
 
     if (limit == 0.0 || beg != ent.beg || end != ent.end || db != ent.drain_bits || lb != ent.limit_bits) {
-        if (cfg_stats >= 2) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_param, 1ULL);
+        if (FA_STATS_DETAIL) fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_fb_param, 1ULL);
         fa_esg_usedemand_impl(g_ptr, factor, stats_ptr, skip_eq, do_pf);
         return;
     }
     if (ent.too_dense) {
-        if (cfg_stats >= 2) {
+        if (FA_STATS_DETAIL) {
             fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_too_dense, 1ULL);
             fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_too_dense_blocks, (uint64_t)ent.nblocks);
         }
@@ -1447,7 +1443,7 @@ void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip
         tp += 48;
     }
 
-    if (cfg_stats >= 2) {
+    if (FA_STATS_DETAIL) {
         fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_replay_groups, 1ULL);
         fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_replay_blocks, (uint64_t)ent.nblocks);
         fa_simd_atomic_fetch_add_u64_relaxed(&en_sp_stat_replay_ch_blocks, (uint64_t)nch);
