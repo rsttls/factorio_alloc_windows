@@ -94,9 +94,11 @@ suite_quick() {
     echo "== without FA_FORCE_INIT"
     run "preset default" 60 fa_test.dll -- factorio_preset 1
     run "preset alias off" 60 fa_test.dll FA_OPT_ALL=0 -- factorio_preset 0
-    run "preset explicit overrides" 60 fa_test.dll FA_ALL_OPT=0 FA_OPT_ALL=1 FA_CB_SKIP=3 \
+    run "preset explicit overrides" 60 fa_test.dll FA_ALL_OPT=0 FA_OPT_ALL=1 FA_CB_OPT=3 FA_CB_SKIP=3 \
+        FA_EN_OPT=1 FA_EN_SPARSE=1 FA_EN_WINDOW=1 FA_EOL_OPT=2 FA_RADAR_OPT=1 FA_RADAR_SCAN=4 \
         FA_AC_BLEND=2 FA_AC_NURBS=1 FA_EOL_WIN=4 FA_CHART_BATCH=1 -- factorio_preset 2
-    run "preset disable overrides" 60 fa_test.dll FA_ALL_OPT=1 FA_OPT_ALL=0 FA_CB_SKIP=0 \
+    run "preset disable overrides" 60 fa_test.dll FA_ALL_OPT=1 FA_OPT_ALL=0 FA_CB_OPT=0 FA_CB_SKIP=0 \
+        FA_EN_OPT=0 FA_EN_SPARSE=0 FA_EN_WINDOW=0 FA_EOL_OPT=0 FA_RADAR_OPT=0 FA_RADAR_SCAN=0 \
         FA_AC_BLEND=0 FA_AC_NURBS=0 FA_EOL_WIN=0 FA_CHART_BATCH=0 -- factorio_preset 3
     run "factorio_proxy"                      60 version.dll -- factorio_proxy
     run "other_program"                       60 fa_test.dll -- other_program

@@ -113,10 +113,15 @@ FA_EXPORT uint32_t __cdecl fa_test_check_heap(void) {
 // Query requested modes separately from active hooks on a non-game PE.
 FA_EXPORT int __cdecl fa_test_preset(int expected) {
     int all = expected == 1 || expected == 3;
-    int extra = expected == 1 || expected == 2;
-    return cfg_all_opt == all && cfg_cb_opt == (all ? fa_default_cb_mode() : 0) &&
-           cfg_cb_skip == extra * 3 && cfg_eol_win == extra * 4 &&
-           cfg_chart_batch == extra && cfg_ac_blend == extra * 2 && cfg_ac_nurbs == extra &&
+    int enabled = expected == 1 || expected == 2;
+    int cb = expected == 2 ? 3 : (enabled ? fa_default_cb_mode() : 0);
+    return cfg_all_opt == all && cfg_cb_opt == cb && cfg_cb_skip == enabled * 3 &&
+           cfg_en_opt == enabled && cfg_en_sparse == enabled && cfg_en_window == enabled &&
+           cfg_eol_opt == enabled * 2 && cfg_eol_win == enabled * 4 &&
+           cfg_radar_opt == enabled && cfg_radar_scan == enabled * 4 &&
+           cfg_chart_batch == enabled && cfg_ac_blend == enabled * 2 && cfg_ac_nurbs == enabled &&
+           !cb_detour_active && !en_detour_active && !en_sparse_active && !en_window_par_active &&
+           !eol_opt_count && !radar_opt_active && !radar_scan_active &&
            !fa_2128 && !cb_skip_active && !eol_win_active &&
            !chart_batch_active && !ac_blend_active && !ac_nurbs_active;
 }
