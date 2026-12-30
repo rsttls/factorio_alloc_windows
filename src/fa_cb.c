@@ -103,9 +103,15 @@ FA_INLINE void cb_stage2(size_t slot, const CbPending *ring, const uint8_t *flag
     }
 }
 
+FA_INLINE void cb_invoke(cb_update_fn fn, void *p, uint64_t tick, void *out) {
+    if (cb_skip_active && cb_try_skip((uint8_t *)p, (uintptr_t)fn - exe_base, tick)) {
+        if (cfg_stats >= 2) fa_atomic_fetch_add_u64(&cb_skipped, 1);
+    } else fn(p, tick, out);
+}
+
 FA_INLINE void cb_dispatch(void *p, uint32_t vt_idx, uint64_t tick, void *out) {
     const cb_update_fn *vt = *(const cb_update_fn *const *)p;
-    vt[vt_idx](p, tick, out);
+    cb_invoke(vt[vt_idx], p, tick, out);
 }
 
 // Each installed worker has one compile-time body profile.
@@ -138,14 +144,14 @@ FA_INLINE void cb_prefetch_batch(void *const *items, size_t len, size_t d1, size
         fa_prefetch_t0(items[k + d1]);
         cb_stage1((uint8_t *)items[k + d2], (k + d2) & mask, ring, flags, last, cache, layout, profile, write_state);
         cb_stage2((k + d3) & mask, ring, flags, layout);
-        ring[k & mask].fn(items[k], map_tick, mt_out);
+        cb_invoke(ring[k & mask].fn, items[k], map_tick, mt_out);
     }
     for (size_t k = steady_end; k < len; k++) {
         if (k + d2 < len) {
             cb_stage1((uint8_t *)items[k + d2], (k + d2) & mask, ring, flags, last, cache, layout, profile, write_state);
         }
         if (k + d3 < len) cb_stage2((k + d3) & mask, ring, flags, layout);
-        ring[k & mask].fn(items[k], map_tick, mt_out);
+        cb_invoke(ring[k & mask].fn, items[k], map_tick, mt_out);
     }
 }
 
@@ -220,6 +226,7 @@ static void install_cbm_worker(void) {
         patch_iat_entry((void **)found.slot, (void *)(uintptr_t)update, NULL);
         if (*found.slot == (uintptr_t)update) {
             cb_write_active  = (update == fa_cbm_update_full_nta_write);
+            cb_skip_active = cfg_cb_skip == 3 && fa_2128 && found.vt_idx == 1;
             cb_detour_active = 1;
             return;
         }

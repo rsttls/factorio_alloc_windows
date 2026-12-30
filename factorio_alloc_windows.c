@@ -117,6 +117,7 @@
 #include "src/fa_pool.c"
 #include "src/fa_factorio.c"
 #include "src/fa_2128.c"
+#include "src/fa_cb_skip.c"
 #include "src/fa_cb.c"
 #include "src/fa_en.c"
 #include "src/fa_eol.c"

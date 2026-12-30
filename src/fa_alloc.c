@@ -85,6 +85,8 @@ static void ensure_init(void) {
         cfg_trim         = env_flag("FA_TRIM",         1);
         cfg_all_opt      = target_proc && env_flag("FA_ALL_OPT", preset_default) > 0;
         cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? 2 : 0) : 0;
+        cfg_cb_skip      = target_proc ? env_flag("FA_CB_SKIP",     cfg_all_opt ? 3 : 0) : 0;
+        if (cfg_cb_skip != 3) cfg_cb_skip = 0;
         cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
         cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);
         cfg_cb_d1        = env_flag("FA_CB_D1",        16);
@@ -346,15 +348,20 @@ static void on_exit_stats(int is_process_exit) {
     }
     n = snprintf(buf, sizeof(buf),
         "[FA-WIN] opts: all=%d en=%d(on=%d) ensp=%d(on=%d,th=%d) enw=%d(on=%d,min=%d) "
-        "eol=%d(n=%d) radar=%d(on=%d) rscan=%d(on=%d) eolw=%d(on=%d)\n",
+        "eol=%d(n=%d) radar=%d(on=%d) rscan=%d(on=%d) eolw=%d(on=%d) cbsk=%d(on=%d)\n",
         cfg_all_opt, cfg_en_opt, en_detour_active,
         cfg_en_sparse, en_sparse_active, cfg_en_sparse_thresh,
         cfg_en_window, en_window_par_active, cfg_en_window_min,
         cfg_eol_opt, eol_opt_count,
         cfg_radar_opt, radar_opt_active,
-        cfg_radar_scan, radar_scan_active, cfg_eol_win, eol_win_active);
+        cfg_radar_scan, radar_scan_active, cfg_eol_win, eol_win_active, cfg_cb_skip, cb_skip_active);
     write_stderr_sn(buf, sizeof(buf), n);
     if (cfg_stats >= 2) {
+        if (cb_skip_active) {
+            n = snprintf(buf, sizeof(buf), "[FA-WIN] cbsk: skipped=%llu\n",
+                         (unsigned long long)fa_atomic_load_u64(&cb_skipped));
+            write_stderr_sn(buf, sizeof(buf), n);
+        }
         fa_en_sparse_format_stats(buf, sizeof(buf));
         if (buf[0]) write_stderr_raw(buf, strlen(buf));
         fa_en_window_format_stats(buf, sizeof(buf));
