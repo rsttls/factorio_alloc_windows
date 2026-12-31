@@ -350,6 +350,27 @@ static int test_entities(void) {
     return 0;
 }
 
+typedef struct {
+    uintptr_t *vt;
+    uint32_t   id;
+} TestSplitItem;
+
+static uint32_t test_split_order[64];
+static uint32_t test_split_count;
+static uint32_t test_split_finish_count;
+static uint8_t  test_split_mt[64];
+
+static void WINAPI test_split_item_cb(void *item, uint64_t tick, void *out) {
+    if (tick == 42ULL && out == test_split_mt && test_split_count < 64U) {
+        test_split_order[test_split_count++] = ((const TestSplitItem *)item)->id;
+    }
+}
+
+static void WINAPI test_split_finish_cb(void *out, size_t start) {
+    (void)start;
+    if (out == test_split_mt) test_split_finish_count++;
+}
+
 static int test_cb_skip(void) {
     static uint8_t b[1024], net[64], proto[2048], ent[256], es[64];
     static uintptr_t vtable[10];
@@ -518,6 +539,84 @@ static int test_cb_skip(void) {
     cb_skip_drain_combinators();
     for (int i = 56; i < 64; ++i) OPT_CHECK(*(double *)(ess[i] + 32) == 8.0);
     for (int i = 64; i < 72; ++i) OPT_CHECK(*(double *)(ess[i] + 32) == 10.0);
+
+    // Verify skip_mode == 1 single-loop split_buf across a batch boundary (20 always + 24 woken, batch 32)
+    {
+        static uintptr_t split_vt[4];
+        static TestSplitItem split_objs[44];
+        static void *split_alw[20];
+        static void *split_wok[24];
+        static uint8_t mock_cbm[0x100];
+        FaCbmInfo saved_cbm = fa_cbm;
+        int saved_cb_active = cb_detour_active;
+        int saved_skip_active = cb_skip_active;
+        int saved_batch = cfg_cb_batch;
+        int saved_d1 = cfg_cb_d1, saved_d2 = cfg_cb_d2, saved_d3 = cfg_cb_d3;
+        void **saved_alw_ptr = cb_skip.always_items;
+        void **saved_wok_ptr = cb_skip.woken_items;
+        uint32_t saved_n_alw = cb_skip.n_always;
+        uint32_t saved_n_wok = cb_skip.n_woken;
+        uint32_t saved_n_comb = cb_skip.n_comb;
+        int saved_act_tick = cb_skip.active_tick;
+
+        memset(mock_cbm, 0, sizeof(mock_cbm));
+        split_vt[0] = (uintptr_t)test_split_item_cb;
+        split_vt[1] = (uintptr_t)test_split_item_cb;
+        for (int i = 0; i < 44; ++i) {
+            split_objs[i].vt = split_vt;
+            split_objs[i].id = (uint32_t)i;
+            if (i < 20) split_alw[i] = &split_objs[i];
+            else split_wok[i - 20] = &split_objs[i];
+        }
+        test_split_count = 0;
+        test_split_finish_count = 0;
+
+        fa_cbm.begin_off   = 0x10;
+        fa_cbm.end_off     = 0x18;
+        fa_cbm.tick_off    = 0x28;
+        fa_cbm.mt_out_off  = 0x30;
+        fa_cbm.mt_stride   = 0x40;
+        fa_cbm.atomic_off  = 0x80;
+        fa_cbm.vt_idx      = 1;
+        fa_cbm.finish_addr = (uintptr_t)test_split_finish_cb;
+        fa_cbm.goocb_valid = 0;
+        *(uint64_t *)(mock_cbm + 0x28) = 42ULL;
+        *(void **)(mock_cbm + 0x30)    = test_split_mt;
+        *(uint64_t *)(mock_cbm + 0x80) = 0ULL;
+
+        cb_skip.always_items = split_alw;
+        cb_skip.woken_items  = split_wok;
+        cb_skip.n_always     = 20U;
+        cb_skip.n_woken      = 24U;
+        cb_skip.n_comb       = 0U;
+        cb_skip.active_tick  = 1;
+        cb_skip_active       = 1;
+        cfg_cb_batch         = 32;
+        cfg_cb_d1            = 16;
+        cfg_cb_d2            = 10;
+        cfg_cb_d3            = 4;
+
+        fa_cbm_update_full_t0(mock_cbm, 0);
+
+        int ok = (test_split_count == 44U && test_split_finish_count == 3U);
+        for (uint32_t i = 0; ok && i < 44U; ++i) {
+            if (test_split_order[i] != i) ok = 0;
+        }
+
+        cb_skip.always_items = saved_alw_ptr;
+        cb_skip.woken_items  = saved_wok_ptr;
+        cb_skip.n_always     = saved_n_alw;
+        cb_skip.n_woken      = saved_n_wok;
+        cb_skip.n_comb       = saved_n_comb;
+        cb_skip.active_tick  = saved_act_tick;
+        fa_cbm = saved_cbm;
+        cb_detour_active = saved_cb_active;
+        cb_skip_active = saved_skip_active;
+        cfg_cb_batch = saved_batch;
+        cfg_cb_d1 = saved_d1; cfg_cb_d2 = saved_d2; cfg_cb_d3 = saved_d3;
+        OPT_CHECK(ok);
+    }
+
     if (cb_skip.slab) {
         VirtualFree(cb_skip.slab, 0, MEM_RELEASE);
         cb_skip.slab = NULL;
@@ -654,6 +753,25 @@ static int test_eol_sort(void) {
     OPT_CHECK(eol_sort_list_impl(&sent, EOL_IDX_INSERTER, 0xb8U, 7) == -1);
     OPT_CHECK(sort_stat_aborts == ab_before + 1U);
 
+    // Reload reset: pending flag clears slots/next_id and forces immediate tick-0 sort
+    cfg_eol_sort = 7;
+    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+    eol_sort_next_id = 0;
+    fa_atomic_store_i32(&eol_sort_reset_pending, 0);
+    test_eol_link(&sent, ents, N, 0xb8U, perm);
+    s_before = sort_stat_sorts;
+    eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
+    OPT_CHECK(sort_stat_sorts == s_before + 1U);
+    test_eol_link(&sent, ents, N, 0xb8U, perm);
+    eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
+    OPT_CHECK(sort_stat_sorts == s_before + 1U); // skipped by period
+    fa_atomic_store_i32(&eol_sort_reset_pending, 1);
+    eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
+    OPT_CHECK(fa_atomic_load_i32(&eol_sort_reset_pending) == 0);
+    OPT_CHECK(sort_stat_sorts == s_before + 2U);
+    OPT_CHECK(eol_sort_next_id == 1U);
+    OPT_CHECK(test_eol_verify_order(&sent, N, EOL_IDX_INSERTER, 0xb8U, 7, (uintptr_t)pool_base));
+
     // Stats formatter sanity
     char sbuf[256];
     cfg_eol_sort = 6;
@@ -663,6 +781,7 @@ static int test_eol_sort(void) {
     // Restore globals
     memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
     eol_sort_next_id = 0;
+    fa_atomic_store_i32(&eol_sort_reset_pending, 0);
     cfg_eol_sort = saved_mode;
     cfg_eol_sort_period = saved_period;
     eol_sort_active = saved_active;
