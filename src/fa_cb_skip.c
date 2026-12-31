@@ -17,8 +17,10 @@
 
 #define CB_SKIP_MIN_COUNT   64U
 #define FA_CB_SKIP_MAX_DIAG 64U
-#define FA_CB_SKIP_SLOT_SZ  64U
-#define FA_CB_SKIP_STUB_SZ  16384U
+#define FA_CB_SKIP_SLOT_SZ      80U
+#define FA_CB_SKIP_STUB_SZ      16384U
+#define FA_CB_SKIP_CBM_LOAD_RVA 0x026ad60U
+#define FA_CB_SKIP_CBM_LOAD_LEN 0x030fU
 
 enum {
     CB_KIND_INS = 0,
@@ -1280,7 +1282,8 @@ static void fa_cb_skip_format_stats(char *buf, size_t cap) {
 
 static size_t cb_skip_emit_inval_stub(uintptr_t addr, size_t func_len,
                                       uint8_t *slot, size_t slot_cap,
-                                      uint64_t dirty_addr, size_t need_bytes) {
+                                      uint64_t dirty_addr, uint64_t extra_addr,
+                                      size_t need_bytes) {
     if (!addr || func_len < need_bytes || !slot || slot_cap < 48U) return 0;
     const uint8_t *src = (const uint8_t *)addr;
     size_t pos = 0;
@@ -1311,9 +1314,10 @@ static size_t cb_skip_emit_inval_stub(uintptr_t addr, size_t func_len,
     // Header:
     //   mov r11, dirty_addr         (49 bb <8>)        = 10 bytes
     //   mov dword ptr [r11], 1      (41 c7 03 01 00 00 00) = 7 bytes
+    //   [optional extra_addr store]                    = 17 bytes
     //   [relocated stolen bytes]                        = pos bytes
     //   jmp qword ptr [rip+0] <ret> (ff 25 00 00 00 00 <8>) = 14 bytes
-    size_t total = 10U + 7U + pos + 14U;
+    size_t total = 17U + (extra_addr ? 17U : 0U) + pos + 14U;
     if (total > slot_cap) return 0;
 
     size_t o = 0;
@@ -1321,6 +1325,12 @@ static size_t cb_skip_emit_inval_stub(uintptr_t addr, size_t func_len,
     memcpy(slot + o, &dirty_addr, 8); o += 8;
     slot[o++] = 0x41; slot[o++] = 0xc7; slot[o++] = 0x03;
     slot[o++] = 0x01; slot[o++] = 0x00; slot[o++] = 0x00; slot[o++] = 0x00;
+    if (extra_addr) {
+        slot[o++] = 0x49; slot[o++] = 0xbb;
+        memcpy(slot + o, &extra_addr, 8); o += 8;
+        slot[o++] = 0x41; slot[o++] = 0xc7; slot[o++] = 0x03;
+        slot[o++] = 0x01; slot[o++] = 0x00; slot[o++] = 0x00; slot[o++] = 0x00;
+    }
 
     size_t code_base = o;
     memcpy(slot + code_base, reloc, pos);
@@ -1375,6 +1385,7 @@ static void install_cb_skip_detours(void) {
 
     FaPatch patches[256];
     uint8_t is_req[256];
+    uint8_t is_cbm_load[256];
     uint32_t seen_rva[256];
     uint32_t n_seen = 0;
     uint32_t n_patch = 0;
@@ -1406,7 +1417,10 @@ static void install_cb_skip_detours(void) {
         int use_rel5 = (rel5 >= INT32_MIN && rel5 <= INT32_MAX);
         size_t need = use_rel5 ? 5U : 14U;
 
-        if (!cb_skip_emit_inval_stub(addr, sp->len, slot, FA_CB_SKIP_SLOT_SZ, dirty_addr, need)) {
+        uint64_t extra = (sp->rva == FA_CB_SKIP_CBM_LOAD_RVA)
+            ? (uint64_t)(uintptr_t)&eol_sort_reset_pending
+            : 0ULL;
+        if (!cb_skip_emit_inval_stub(addr, sp->len, slot, FA_CB_SKIP_SLOT_SZ, dirty_addr, extra, need)) {
             if (sp->required) {
                 fa_cb_skip.fail_step = (int)(10 + i);
                 VirtualFree(stub_page, 0, MEM_RELEASE);
@@ -1428,8 +1442,9 @@ static void install_cb_skip_detours(void) {
         } else {
             p = fa_jump_patch(addr, (uintptr_t)slot);
         }
-        is_req[n_patch]  = sp->required;
-        patches[n_patch] = p;
+        is_req[n_patch]      = sp->required;
+        is_cbm_load[n_patch] = (extra != 0ULL) ? 1U : 0U;
+        patches[n_patch]     = p;
         n_patch++;
     }
 
@@ -1449,6 +1464,7 @@ static void install_cb_skip_detours(void) {
             fa_cb_skip.inval_failed++;
             continue;
         }
+        if (is_cbm_load[i]) cbm_load_reset_hooked = 1;
         installed++;
     }
     fa_cb_skip.inval_installed = installed;

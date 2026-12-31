@@ -299,6 +299,12 @@ static void eol_sort_maybe(void *sent, int eol_idx, uint32_t node_off) {
     if ((mode == 4 || mode == 5 || (mode >= 7 && mode <= 9)) && !fa_eol_pos.valid) return;
     if (mode == 3 && eol_idx == EOL_IDX_INSERTER && !fa_eol_pos.ins_tgt_valid) return;
     if (FA_UNLIKELY(eol_sort_in_progress)) return;
+    if (FA_UNLIKELY(fa_atomic_load_i32_relaxed(&eol_sort_reset_pending) != 0)) {
+        if (fa_atomic_xchg_i32(&eol_sort_reset_pending, 0) != 0) {
+            memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+            eol_sort_next_id = 0;
+        }
+    }
 
     FaEolSortSlot *sl = eol_sort_find_slot(sent);
     if (!sl) return;

@@ -652,9 +652,37 @@ static void install_eol_opt_detours(void) {
         build_eol_bridge(&br[i], deep ? fns_d3[i] : fns_d2[i], stub);
         patches[count++] = fa_jump_patch(br[i].entry_addr, (uintptr_t)stub);
     }
+    FaPatch load_patch;
+    int hook_load = 0;
+    if (fa_2128 && cfg_eol_sort > 0 && !cbm_load_reset_hooked) {
+        uint32_t load_rva = cb_skip_inval_rva_2128(FA_CB_SKIP_CBM_LOAD_RVA);
+        if (load_rva) {
+            uintptr_t load_addr = exe_base + load_rva;
+            uint8_t *load_slot = page + (size_t)EOL_NUM_BRIDGES * 64U;
+            intptr_t rel5 = (intptr_t)(uintptr_t)load_slot - (intptr_t)(load_addr + 5U);
+            int use_rel5 = (rel5 >= INT32_MIN && rel5 <= INT32_MAX);
+            if (cb_skip_emit_inval_stub(load_addr, FA_CB_SKIP_CBM_LOAD_LEN, load_slot, 96U,
+                                        (uint64_t)(uintptr_t)&eol_sort_reset_pending, 0ULL,
+                                        use_rel5 ? 5U : 14U) > 0) {
+                memset(&load_patch, 0, sizeof(load_patch));
+                load_patch.addr = load_addr;
+                load_patch.data = 0;
+                if (use_rel5) {
+                    int32_t d = (int32_t)rel5;
+                    load_patch.bytes[0] = 0xe9;
+                    memcpy(load_patch.bytes + 1, &d, 4);
+                    load_patch.size = 5;
+                } else {
+                    load_patch = fa_jump_patch(load_addr, (uintptr_t)load_slot);
+                }
+                hook_load = 1;
+            }
+        }
+    }
     if (fa_seal_code(page, 4096) && fa_apply_patches(patches, count)) {
         eol_opt_count = count;
         eol_win_active = window;
+        if (hook_load && fa_apply_patches(&load_patch, 1)) cbm_load_reset_hooked = 1;
         if (fa_2128 && cfg_eol_sort > 0) {
             fa_eol_pos.pos_x_off     = 0x50U;
             fa_eol_pos.pos_y_off     = 0x54U;
