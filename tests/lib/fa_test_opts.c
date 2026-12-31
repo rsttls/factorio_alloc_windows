@@ -327,7 +327,7 @@ static int test_entities(void) {
     test_sentinel = &head;
     *(void **)head = nodes[1] + 0xb8;
     *(void **)(nodes[1] + 0xb8) = &head;
-    OPT_CHECK(eol_simple_impl(&head, &iter, test_update, 0xb8, 1) == 1);
+    OPT_CHECK(eol_simple_impl(&head, &iter, test_update, EOL_IDX_LAB, 0xb8, 1) == 1);
     OPT_CHECK(test_receiver == nodes[0] + 0xb0 && iter == &head);
 
     uintptr_t saved = fa_eol_syms.inserter_upd;
@@ -418,6 +418,255 @@ static int test_cb_skip(void) {
     OPT_CHECK(fa_cb_skip.elec_es_vtable == 0x218f5d8U);
     OPT_CHECK(fa_cb_skip.void_es_vtable == 0x21bb348U);
     fa_2128 = FA_2128_NONE;
+
+    // Exercise relaxed mode 1 (two-segment always + woken + parallel combinator drain)
+    static uint8_t cbm[128], net_quiet[64], net_active[64];
+    static uint8_t objs[72][1024], ents[72][256], protos[72][2048], ess[72][64];
+    static void *items[72];
+    memset(net_quiet, 0, sizeof(net_quiet));
+    memset(net_active, 0, sizeof(net_active));
+    net_active[0x28] = 1;
+    exe_base = 0;
+    cb_skip_init_classes_2128();
+    fa_cb_skip.elec_es_vtable = (uintptr_t)vtable;
+    fa_cb_skip.void_es_vtable = (uintptr_t)(vtable + 1);
+    fa_cbm.begin_off = 0x10;
+    fa_cbm.end_off   = 0x18;
+    for (int i = 0; i < 72; ++i) {
+        memset(objs[i], 0, sizeof(objs[i]));
+        if (i < 16) {
+            // Always items (invalid vtable)
+            items[i] = objs[i];
+            *(uintptr_t *)items[i] = 0x1234U;
+        } else if (i < 40) {
+            // Quiet single-wire Inserter
+            uint8_t *o = objs[i];
+            o[0x11] = o[0x29] = o[0x1c0] = o[0x201] = 1;
+            *(void **)(o + 0x98) = net_quiet;
+            *(void **)(o + 0xb8) = net_quiet;
+            items[i] = o + 0x208;
+            *(uintptr_t *)items[i] = 0x203c6c0U;
+        } else if (i < 48) {
+            // Active single-wire Inserter
+            uint8_t *o = objs[i];
+            o[0x11] = o[0x29] = o[0x1c0] = o[0x201] = 1;
+            *(void **)(o + 0x98) = net_active;
+            *(void **)(o + 0xb8) = net_active;
+            items[i] = o + 0x208;
+            *(uintptr_t *)items[i] = 0x203c6c0U;
+        } else if (i < 52) {
+            // Dual-wire Inserter (quiet red, active green)
+            uint8_t *o = objs[i];
+            o[0x11] = o[0x29] = o[0x2a] = o[0x1c0] = 1;
+            o[0x201] = 1;
+            *(void **)(o + 0x98)  = net_quiet;
+            *(void **)(o + 0xb8)  = net_quiet;
+            *(void **)(o + 0x120) = net_active;
+            *(void **)(o + 0x140) = net_active;
+            items[i] = o + 0x208;
+            *(uintptr_t *)items[i] = 0x203c6c0U;
+        } else if (i < 56) {
+            // No-wire quiet Inserter
+            uint8_t *o = objs[i];
+            o[0x11] = 1;
+            items[i] = o + 0x208;
+            *(uintptr_t *)items[i] = 0x203c6c0U;
+        } else if (i < 64) {
+            // Quiet combinator (energy should be drained)
+            uint8_t *o = objs[i];
+            memset(ents[i], 0, sizeof(ents[i]));
+            memset(protos[i], 0, sizeof(protos[i]));
+            memset(ess[i], 0, sizeof(ess[i]));
+            *(void **)(o + 8) = ents[i];
+            *(void **)(ents[i] + 0x48) = protos[i];
+            *(void **)(ents[i] + 0xb8) = ess[i];
+            *(double *)(protos[i] + 0x718) = 2.0;
+            *(void **)ess[i] = vtable;
+            *(double *)(ess[i] + 32) = 10.0;
+            o[0x31] = 1;
+            *(void **)(o + 0xc0) = net_quiet;
+            items[i] = o + 0x18;
+            *(uintptr_t *)items[i] = 0x223a210U;
+        } else {
+            // Active combinator (energy must NOT be drained)
+            uint8_t *o = objs[i];
+            memset(ents[i], 0, sizeof(ents[i]));
+            memset(protos[i], 0, sizeof(protos[i]));
+            memset(ess[i], 0, sizeof(ess[i]));
+            *(void **)(o + 8) = ents[i];
+            *(void **)(ents[i] + 0x48) = protos[i];
+            *(void **)(ents[i] + 0xb8) = ess[i];
+            *(double *)(protos[i] + 0x718) = 2.0;
+            *(void **)ess[i] = vtable;
+            *(double *)(ess[i] + 32) = 10.0;
+            o[0x31] = 1;
+            *(void **)(o + 0xc0) = net_active;
+            items[i] = o + 0x18;
+            *(uintptr_t *)items[i] = 0x223a210U;
+        }
+    }
+    *(void ***)(cbm + 0x10) = items;
+    *(void ***)(cbm + 0x18) = items + 72;
+    cb_skip.built = 0;
+    cb_skip.last_tick = 0;
+    fa_cbm_prepare_core(cbm, 10, 1);
+    OPT_CHECK(cb_skip.active_tick == 1);
+    OPT_CHECK(cb_skip.n_always == 16U);
+    OPT_CHECK(cb_skip.n_nowire == 4U);
+    OPT_CHECK(cb_skip.n_comb == 16U);
+    OPT_CHECK(cb_skip.n_woken == 20U); // 8 active ins + 4 dual ins + 8 active comb
+    cb_skip_drain_combinators();
+    for (int i = 56; i < 64; ++i) OPT_CHECK(*(double *)(ess[i] + 32) == 8.0);
+    for (int i = 64; i < 72; ++i) OPT_CHECK(*(double *)(ess[i] + 32) == 10.0);
+    if (cb_skip.slab) {
+        VirtualFree(cb_skip.slab, 0, MEM_RELEASE);
+        cb_skip.slab = NULL;
+        cb_skip.slab_cap = 0;
+    }
+    memset(&cb_skip, 0, sizeof(cb_skip));
+    memset(&fa_cb_skip, 0, sizeof(fa_cb_skip));
+    return 0;
+}
+
+static void test_eol_link(FaEolNode *sent, uint8_t (*ents)[0x200], int n, uint32_t node_off, const int *perm) {
+    FaEolNode *prev = sent;
+    for (int i = 0; i < n; ++i) {
+        FaEolNode *nd = (FaEolNode *)(ents[perm ? perm[i] : i] + node_off);
+        prev->next = nd;
+        nd->prev = prev;
+        prev = nd;
+    }
+    prev->next = sent;
+    sent->prev = prev;
+}
+
+static int test_eol_verify_order(const FaEolNode *sent, int n, int eol_idx, uint32_t node_off, int mode, uintptr_t pbase) {
+    const FaEolNode *prev = sent;
+    const FaEolNode *cur = sent->next;
+    int seen = 0;
+    uint64_t prev_key = 0;
+    while (cur != sent) {
+        if (!cur || cur->prev != prev || seen >= n) return 0;
+        uint64_t key = eol_sort_key(cur, eol_idx, node_off, mode, pbase);
+        if (seen > 0 && key < prev_key) return 0;
+        prev_key = key;
+        prev = cur;
+        cur = cur->next;
+        seen++;
+    }
+    return sent->prev == prev && seen == n;
+}
+
+static int test_eol_sort(void) {
+    enum { N = 96 };
+    static uint8_t ents[N][0x200];
+    static uint8_t tgts[8][64];
+    int perm[N];
+    FaEolNode sent;
+    int saved_mode = cfg_eol_sort;
+    int saved_period = cfg_eol_sort_period;
+    int saved_active = eol_sort_active;
+    FaEolPosInfo saved_pos = fa_eol_pos;
+    uint32_t seed = 0x12345678U;
+    for (int i = 0; i < N; ++i) {
+        memset(ents[i], 0, sizeof(ents[i]));
+        seed = 1664525U * seed + 1013904223U;
+        int32_t px = (int32_t)((seed % 200000U) - 100000U);
+        seed = 1664525U * seed + 1013904223U;
+        int32_t py = (int32_t)((seed % 200000U) - 100000U);
+        uint64_t un = (uint64_t)(i + 1) * 3U + (seed & 1U);
+        memcpy(ents[i] + 0x50U, &px, 4);
+        memcpy(ents[i] + 0x54U, &py, 4);
+        memcpy(ents[i] + 0xa0U, &un, 8);
+        *(void **)(ents[i] + 0x198U) = (i & 1) ? (void *)tgts[i & 7] : NULL;
+        *(void **)(ents[i] + 0x1d0U) = (void *)tgts[(i + 3) & 7];
+        perm[i] = N - 1 - i;
+    }
+
+    fa_eol_pos.pos_x_off     = 0x50U;
+    fa_eol_pos.pos_y_off     = 0x54U;
+    fa_eol_pos.unit_num_off  = 0xa0U;
+    fa_eol_pos.valid         = 1U;
+    fa_eol_pos.ins_tgt_valid = 1U;
+    cfg_eol_sort_period      = 64;
+
+    // Test modes 7, 8, 9 (address-independent), plus 1, 2, 3, 4, 5, 6
+    static const int modes[] = { 7, 8, 9, 1, 2, 3, 4, 5, 6 };
+    for (unsigned mi = 0; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
+        int m = modes[mi];
+        cfg_eol_sort = m;
+        memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+        eol_sort_next_id = 0;
+        uint64_t s_before = sort_stat_sorts;
+        test_eol_link(&sent, ents, N, 0xb8U, perm);
+        eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
+        OPT_CHECK(sort_stat_sorts == s_before + 1U);
+        OPT_CHECK(test_eol_verify_order(&sent, N, EOL_IDX_INSERTER, 0xb8U, m, (uintptr_t)pool_base));
+    }
+
+    // Mode 7 skips Projectile (node_off 0x88) & Radar (0xb8), sorts Asteroid using pos_tie
+    cfg_eol_sort = 7;
+    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+    eol_sort_next_id = 0;
+    uint64_t s_before = sort_stat_sorts;
+    test_eol_link(&sent, ents, N, 0x88U, perm);
+    eol_sort_maybe(&sent, EOL_IDX_PROJECTILE, 0x88U);
+    OPT_CHECK(sort_stat_sorts == s_before);
+    test_eol_link(&sent, ents, N, 0xb8U, perm);
+    eol_sort_maybe(&sent, EOL_IDX_RADAR, 0xb8U);
+    OPT_CHECK(sort_stat_sorts == s_before);
+    eol_sort_maybe(&sent, EOL_IDX_ASTEROID, 0xb8U);
+    OPT_CHECK(sort_stat_sorts == s_before + 1U);
+    OPT_CHECK(test_eol_verify_order(&sent, N, EOL_IDX_ASTEROID, 0xb8U, 7, (uintptr_t)pool_base));
+
+    // Mode 1 skips non-Inserter
+    cfg_eol_sort = 1;
+    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+    eol_sort_next_id = 0;
+    s_before = sort_stat_sorts;
+    test_eol_link(&sent, ents, N, 0xb8U, perm);
+    eol_sort_maybe(&sent, EOL_IDX_ASSEMBLER, 0xb8U);
+    OPT_CHECK(sort_stat_sorts == s_before);
+
+    // Already sorted fast-skip, small-list skip, period skip, invalid-pos guard, corrupt prev abort
+    cfg_eol_sort = 7;
+    OPT_CHECK(eol_sort_list_impl(&sent, EOL_IDX_ASTEROID, 0xb8U, 7) == 1);
+    uint64_t alr_before = sort_stat_already;
+    OPT_CHECK(eol_sort_list_impl(&sent, EOL_IDX_ASTEROID, 0xb8U, 7) == 0);
+    OPT_CHECK(sort_stat_already == alr_before + 1U);
+
+    uint64_t sk_before = sort_stat_skips;
+    test_eol_link(&sent, ents, 32, 0xb8U, NULL);
+    OPT_CHECK(eol_sort_list_impl(&sent, EOL_IDX_INSERTER, 0xb8U, 7) == 0);
+    OPT_CHECK(sort_stat_skips == sk_before + 1U);
+
+    test_eol_link(&sent, ents, N, 0xb8U, perm);
+    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+    eol_sort_next_id = 0;
+    s_before = sort_stat_sorts;
+    fa_eol_pos.valid = 0U;
+    eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
+    OPT_CHECK(sort_stat_sorts == s_before);
+    fa_eol_pos.valid = 1U;
+
+    uint64_t ab_before = sort_stat_aborts;
+    sent.next->next->prev = &sent; // corrupt prev pointer
+    OPT_CHECK(eol_sort_list_impl(&sent, EOL_IDX_INSERTER, 0xb8U, 7) == -1);
+    OPT_CHECK(sort_stat_aborts == ab_before + 1U);
+
+    // Stats formatter sanity
+    char sbuf[256];
+    cfg_eol_sort = 6;
+    fa_eol_sort_format_stats(sbuf, sizeof(sbuf));
+    OPT_CHECK(strstr(sbuf, "[FA EOL SORT]") != NULL && strstr(sbuf, "inv=") != NULL);
+
+    // Restore globals
+    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
+    eol_sort_next_id = 0;
+    cfg_eol_sort = saved_mode;
+    cfg_eol_sort_period = saved_period;
+    eol_sort_active = saved_active;
+    fa_eol_pos = saved_pos;
     return 0;
 }
 
@@ -578,6 +827,7 @@ FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();
+    if (!err) err = test_eol_sort();
     if (!err) err = test_cb_skip();
     if (!err) err = test_blend();
     if (!err) err = test_spline();

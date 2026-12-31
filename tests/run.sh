@@ -84,7 +84,7 @@ suite_quick() {
     run "process_exit"                        60 fa_test.dll $T -- process_exit
 
     echo "== release builds without test hooks"
-    for lib in fa_release.dll version.dll; do
+    for lib in fa_release.dll version.dll version_relaxed.dll; do
         run "$lib api"                            300 $lib $T -- api
         run "$lib invalid_free"                   300 $lib $T -- invalid_free
         run "$lib random_threads seed 4"          600 $lib $T -- random_threads 4 3 6 40000
@@ -100,6 +100,12 @@ suite_quick() {
     run "preset disable overrides" 60 fa_test.dll FA_ALL_OPT=1 FA_OPT_ALL=0 FA_CB_OPT=0 FA_CB_SKIP=0 \
         FA_EN_OPT=0 FA_EN_SPARSE=0 FA_EN_WINDOW=0 FA_EOL_OPT=0 FA_RADAR_OPT=0 FA_RADAR_SCAN=0 \
         FA_AC_BLEND=0 FA_AC_NURBS=0 FA_EOL_WIN=0 FA_CHART_BATCH=0 -- factorio_preset 3
+    run "preset relaxed on" 60 fa_test.dll FA_RELAXED=1 -- factorio_preset 4
+    run "preset relaxed only" 60 fa_test.dll FA_ALL_OPT=0 FA_RELAXED=1 -- factorio_preset 5
+    run "preset relaxed overrides" 60 fa_test.dll FA_RELAXED=1 FA_CB_SKIP=3 FA_EOL_SORT=0 -- factorio_preset 6
+    run "preset relaxed dll default" 60 fa_test_relaxed.dll -- factorio_preset 4
+    run "preset relaxed dll off" 60 fa_test_relaxed.dll FA_RELAXED=0 -- factorio_preset 1
+    run "preset relaxed dll all off" 60 fa_test_relaxed.dll FA_ALL_OPT=0 -- factorio_preset 0
     run "factorio_proxy"                      60 version.dll -- factorio_proxy
     run "other_program"                       60 fa_test.dll -- other_program
 }
