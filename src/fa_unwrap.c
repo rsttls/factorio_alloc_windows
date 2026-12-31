@@ -301,10 +301,150 @@ FA_INLINE uintptr_t resolve_caller_slot(uintptr_t *ret_slot, int is_heap_direct)
     return pc;
 }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
+  #define FA_HAS_ADDR_OF_RET 1
+#elif defined(__has_builtin)
+  #if __has_builtin(_AddressOfReturnAddress)
+    #define FA_HAS_ADDR_OF_RET 1
+  #endif
+#endif
+
+#if (defined(__clang__) && !defined(FA_HAS_ADDR_OF_RET)) || defined(FA_TESTING)
+static int fa_parse_self_unwind_info(DWORD64 img_base, const RUNTIME_FUNCTION *rf,
+                                     int *out_use_bp, int64_t *out_bytes) {
+    int use_bp = 0;
+    int64_t bytes = 0;
+    for (int chain = 0; chain < 6 && rf; chain++) {
+        if (rf->UnwindData & 1U) {
+            rf = (const RUNTIME_FUNCTION *)(uintptr_t)(img_base + (rf->UnwindData & ~1U));
+            continue;
+        }
+        const FA_UNWIND_INFO *ui = (const FA_UNWIND_INFO *)(uintptr_t)(img_base + rf->UnwindData);
+        if (!ui || ui->Version == 0 || ui->Version > 2) return 0;
+
+        uint32_t i = 0;
+        while (i < ui->CountOfCodes) {
+            uint8_t op   = ui->UnwindCode[i].s.UnwindOp;
+            uint8_t info = ui->UnwindCode[i].s.OpInfo;
+            switch (op) {
+                case FA_UWOP_PUSH_NONVOL:
+                    bytes += 8;
+                    i += 1;
+                    break;
+                case FA_UWOP_ALLOC_SMALL:
+                    bytes += (int64_t)info * 8 + 8;
+                    i += 1;
+                    break;
+                case FA_UWOP_ALLOC_LARGE:
+                    if (info == 0) {
+                        if (i + 1 >= ui->CountOfCodes) return 0;
+                        bytes += (int64_t)ui->UnwindCode[i + 1].FrameOffset * 8;
+                        i += 2;
+                    } else {
+                        if (i + 2 >= ui->CountOfCodes) return 0;
+                        uint32_t sz = (uint32_t)ui->UnwindCode[i + 1].FrameOffset |
+                                      ((uint32_t)ui->UnwindCode[i + 2].FrameOffset << 16);
+                        bytes += (int64_t)sz;
+                        i += 3;
+                    }
+                    break;
+                case FA_UWOP_SET_FPREG:
+                    if (ui->FrameRegister != 5) return 0;
+                    use_bp = 1;
+                    bytes = -((int64_t)ui->FrameOffset * 16);
+                    i += 1;
+                    break;
+                case FA_UWOP_SAVE_NONVOL:
+                case FA_UWOP_SAVE_XMM128:
+                    i += 2;
+                    break;
+                case FA_UWOP_SAVE_NONVOL_FAR:
+                case FA_UWOP_SAVE_XMM128_FAR:
+                    i += 3;
+                    break;
+                case FA_UWOP_EPILOG:
+                    if (ui->Version < 2 || i + 1 >= ui->CountOfCodes) return 0;
+                    i += 2;
+                    break;
+                case FA_UWOP_PUSH_MACHFRAME:
+                    bytes += (info ? 48 : 40);
+                    i += 1;
+                    break;
+                default:
+                    return 0;
+            }
+        }
+        if (ui->Flags & FA_UNW_FLAG_CHAININFO) {
+            uint32_t aligned_codes = (ui->CountOfCodes + 1U) & ~1U;
+            rf = (const RUNTIME_FUNCTION *)&ui->UnwindCode[aligned_codes];
+        } else {
+            break;
+        }
+    }
+
+    if (bytes < 0 || (bytes & 7) != 0 || bytes > 4096) return 0;
+    *out_use_bp = use_bp;
+    *out_bytes  = bytes;
+    return 1;
+}
+#endif
+
+#ifdef FA_HAS_ADDR_OF_RET
+  #if defined(__clang__) && !defined(_MSC_VER)
+    void *_AddressOfReturnAddress(void);
+  #endif
   #define FA_RESOLVE_CALLER(is_heap) resolve_caller_slot((uintptr_t *)_AddressOfReturnAddress(), (is_heap))
+#elif defined(__clang__)
+  // On Win64, Clang sets RBP to RSP + FrameOffset and lowers __builtin_frame_address(0)
+  // to RSP, placing the return address slot well above it. Decode our hook's own .pdata
+  // UNWIND_INFO once per hook call site (exact Win64 RtlVirtualUnwind rules) and cache it.
+  FA_WORKER_FN
+  static int32_t fa_find_self_ret_offset(uintptr_t *sp, uintptr_t *bp, uintptr_t ret_pc) {
+      uintptr_t self_pc = (uintptr_t)__builtin_return_address(0);
+      DWORD64 img_base = 0;
+      const RUNTIME_FUNCTION *rf = RtlLookupFunctionEntry((DWORD64)self_pc, &img_base, NULL);
+      if (!rf || (DWORD64)self_pc < img_base + rf->BeginAddress ||
+          (DWORD64)self_pc >= img_base + rf->EndAddress) {
+          return -1;
+      }
+
+      int use_bp = 0;
+      int64_t bytes = 0;
+      if (!fa_parse_self_unwind_info(img_base, rf, &use_bp, &bytes)) return -1;
+      int32_t qwords = (int32_t)(bytes >> 3);
+      uintptr_t *slot = (use_bp ? bp : sp) + qwords;
+      ULONG_PTR stack_lo, stack_hi;
+      fa_get_stack_bounds(&stack_lo, &stack_hi);
+      if ((ULONG_PTR)slot < stack_lo || (ULONG_PTR)(slot + 1) > stack_hi) return -1;
+      if (*slot != ret_pc) return -1;
+      return ((qwords + 1) << 1) | (use_bp ? 1 : 0);
+  }
+
+  FA_INLINE uintptr_t resolve_caller_clang(uintptr_t pc, uintptr_t *sp, uintptr_t *bp,
+                                           volatile int32_t *cache, int is_heap_direct) {
+      if (!cfg_unwrap) return pc;
+      int32_t enc = fa_atomic_load_i32_relaxed(cache);
+      if (FA_UNLIKELY(enc <= 0)) {
+          if (enc < 0) return pc;
+          enc = fa_find_self_ret_offset(sp, bp, pc);
+          fa_atomic_store_i32(cache, enc);
+          if (enc <= 0) return pc;
+      }
+      uintptr_t *slot = ((enc & 1) ? bp : sp) + ((enc >> 1) - 1);
+      if (FA_LIKELY(*slot == pc)) {
+          return resolve_caller_slot(slot, is_heap_direct);
+      }
+      return pc;
+  }
+
+  #define FA_RESOLVE_CALLER(is_heap) __extension__ ({ \
+      static volatile int32_t _fa_ret_off = 0; \
+      uintptr_t *_fa_sp, *_fa_bp; \
+      __asm__ volatile("movq %%rsp, %0\n\tmovq %%rbp, %1" : "=r"(_fa_sp), "=r"(_fa_bp)); \
+      resolve_caller_clang((uintptr_t)__builtin_return_address(0), _fa_sp, _fa_bp, &_fa_ret_off, (is_heap)); \
+  })
 #else
-  // On MinGW-w64 GCC/Clang, verify that the frame-pointer return slot matches __builtin_return_address(0)
+  // On MinGW-w64 GCC, verify that the frame-pointer return slot matches __builtin_return_address(0)
   // (scanning up to 8 qwords above RBP in case Win64 SEH pushed callee-saved registers before RBP).
   FA_INLINE uintptr_t resolve_caller_gcc(uintptr_t pc, uintptr_t *fp_slot, int is_heap_direct) {
       if (!cfg_unwrap) return pc;
