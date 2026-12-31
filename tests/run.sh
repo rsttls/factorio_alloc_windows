@@ -78,6 +78,7 @@ suite_quick() {
     run "trim FA_TRIM=0"                      300 fa_test.dll $T FA_TRIM=0 -- trim 0
     run "sym grouping default"                300 fa_test.dll $T -- sym_grouping 1
     run "sym grouping disabled"               300 fa_test.dll $T FA_SYM=0 FA_PC_SHIFT=0 -- sym_grouping 0
+    run "unwrap caller"                       300 fa_test.dll $T -- unwrap_caller
     run "decoder_patch"                       300 fa_test.dll $T -- decoder_patch
     run "detours_cb"                          300 fa_test.dll $T -- detours_cb
     run "optimization regressions"            300 fa_test.dll $T -- opts

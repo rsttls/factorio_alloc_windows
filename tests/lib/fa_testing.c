@@ -107,6 +107,12 @@ FA_EXPORT uint32_t __cdecl fa_test_check_heap(void) {
     return bad;
 }
 
+FA_EXPORT int __cdecl fa_test_self_unwind(uint64_t img_base, const void *rf,
+                                          int *out_use_bp, int64_t *out_bytes) {
+    return fa_parse_self_unwind_info((DWORD64)img_base, (const RUNTIME_FUNCTION *)rf,
+                                     out_use_bp, out_bytes);
+}
+
 #include "fa_test_cb.c"
 #include "fa_test_opts.c"
 
