@@ -26,7 +26,7 @@ This repository contains the Windows x64 port of [factorio_alloc for Linux](http
 
 ## Performance
 
-The following measurements are from **Linux only** (`2×1500` ticks across 5 saves, Exp 44, after the `src/fa_en.c` `fp-contract=off` fix). Windows performance has not been measured, and Windows has no `FA_HUGE_TEXT` setting (which is included in Linux `FA_ALL_OPT=1`).
+The following measurements are from **Linux only** (`2×1500` ticks across 5 saves, Exp 44, after the `src/fa_en.c` `fp-contract=off` fix). Windows performance has not been measured, and Windows has no `FA_HUGE_TEXT` setting (which is included in Linux `FA_ALL_OPT=1`). Gains on Windows may differ, though they should be similar.
 
 On Linux, `FA_ALL_OPT=1` improves UPS over stock `glibc` by **+52.14% on Intel** and **+56.00% on AMD** (**+28.91%** and **+31.40%** over `mimalloc` with 1 GiB huge pages); adding `FA_RELAXED=1` reaches **+56.05% on Intel** and **+57.77% on AMD** (**+32.23%** and **+32.90%** over `mimalloc`).
 
