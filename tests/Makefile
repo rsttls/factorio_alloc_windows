@@ -12,7 +12,7 @@ LIB_FLAGS := -O3 -march=native -Wall -Wextra -Werror -shared
 T_FLAGS   := -O2 -g -Wall -Wextra -Wno-unused-function -Ilib
 HEADERS   := $(wildcard lib/*.h)
 
-LIBS  := $(B)/fa_release.dll $(B)/version.dll $(B)/fa_test.dll
+LIBS  := $(B)/fa_release.dll $(B)/version.dll $(B)/version_relaxed.dll $(B)/fa_test.dll $(B)/fa_test_relaxed.dll
 TESTS := $(patsubst cases/%.c,$(B)/%.exe,$(wildcard cases/*.c))
 
 .PHONY: all test quick full matrix clean
@@ -25,8 +25,14 @@ $(B)/fa_release.dll: $(DEPS) | $(B)
 $(B)/version.dll: $(DEPS) | $(B)
 	$(CC) $(LIB_FLAGS) -DFA_PROXY_VERSION $(SRC) -o $@
 
+$(B)/version_relaxed.dll: $(DEPS) | $(B)
+	$(CC) $(LIB_FLAGS) -DFA_PROXY_VERSION -DFA_DEFAULT_RELAXED=1 $(SRC) -o $@
+
 $(B)/fa_test.dll: $(TSRC) $(TDEPS) $(DEPS) | $(B)
 	$(CC) $(LIB_FLAGS) $< -o $@
+
+$(B)/fa_test_relaxed.dll: $(TSRC) $(TDEPS) $(DEPS) | $(B)
+	$(CC) $(LIB_FLAGS) -DFA_DEFAULT_RELAXED=1 $< -o $@
 
 $(B)/%.exe: cases/%.c $(HEADERS) | $(B)
 	$(CC) $(T_FLAGS) $< -o $@ $(LDLIBS)
