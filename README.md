@@ -26,33 +26,37 @@ This repository contains the Windows x64 port of [factorio_alloc for Linux](http
 
 ## Performance
 
-The following measurements are from **Linux only**. Windows performance has not been measured. Across four saves, the full optimizations improved UPS over an optimized Linux `main` configuration by **7.73% on Intel** and **9.98% on AMD** (geometric means).
+The following measurements are from **Linux only** (`2×1500` ticks across 5 saves, Exp 44, after the `src/fa_en.c` `fp-contract=off` fix). Windows performance has not been measured, and Windows has no `FA_HUGE_TEXT` setting (which is included in Linux `FA_ALL_OPT=1`).
 
-These results come from [Experiment 23](https://github.com/rsttls/factorio_alloc/blob/4512ed20252239ec5fc6e8b5156cb14baecc18a7/EXPERIMENTS.md?plain=1#L612) on experimental snapshot `b29e9e677787`. Each configuration ran twice for 2,000 ticks per save. Simulation checksums matched across all 40 runs for their respective saves.
+On Linux, `FA_ALL_OPT=1` improves UPS over stock `glibc` by **+52.14% on Intel** and **+56.00% on AMD** (**+28.91%** and **+31.40%** over `mimalloc` with 1 GiB huge pages); adding `FA_RELAXED=1` reaches **+56.05% on Intel** and **+57.77% on AMD** (**+32.23%** and **+32.90%** over `mimalloc`).
 
-Both Linux configurations used `FA_HUGE_TEXT=2` and either `FA_CB_OPT=1` on Intel or `FA_CB_OPT=2` on AMD. The full configuration added the electric network, entity update and radar optimizations. These measurements predate the five additional Windows features below. Windows has no `FA_HUGE_TEXT` setting.
+`mimalloc` was run with `MIMALLOC_PURGE_DELAY=-1 MIMALLOC_ALLOW_THP=1 MIMALLOC_ALLOW_LARGE_OS_PAGES=1` (`18 GiB` huge pages on Intel, `4 GiB` huge pages on AMD). All 5 saves match vanilla `glibc` simulation checksums exactly under `mimalloc`, `falloc`, and `FA_ALL_OPT=1` (`Intel == AMD`). `FA_RELAXED=1` is intentionally self-deterministic (`Intel == AMD`, 20/20 runs) across all 5 saves.
 
-### Linux on Intel Core i7-12700KF
+See the Linux [EXPERIMENTS.md](https://github.com/rsttls/factorio_alloc/blob/2.1.28-experiemental/EXPERIMENTS.md) for the complete experiment log and checksum table.
 
-| Save | Stock (glibc) UPS | `main` UPS | Full UPS | Full vs `main` | Full vs stock |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `clux-5M-prom-106` | 75.19 | 96.82 | 99.39 | +2.65% | +32.19% |
-| `dmb_abucnasty_2026_08_28` | 111.99 | 136.42 | 146.30 | +7.24% | +30.64% |
-| `mrx8024-8M-ammo` | 126.26 | 160.41 | 184.63 | +15.09% | +46.23% |
-| `mrx8024-8M-prom` | 47.23 | 61.80 | 65.69 | +6.29% | +39.06% |
-| **Geometric mean gain** | — | — | — | **+7.73%** | **+36.89%** |
+### Linux on Intel Core i7-12700KF (`2×1500` ticks)
 
-### Linux on AMD Ryzen 5 5500
+| Save | `glibc` | `mimalloc` (18G HP) | `falloc` | `FA_ALL_OPT=1` | `ALL_OPT + RELAXED` | `ALL_OPT` vs `glibc` / `mimalloc` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Megabase_600_Nauvis_done` | 121.54 | 141.17 | 145.88 | 186.86 | 191.44 | +53.75% / +32.36% |
+| `clux-5M-prom-106` | 75.13 | 91.78 | 94.99 | 106.14 | 108.17 | +41.29% / +15.65% |
+| `dmb_abucnasty_2026_08_28` | 111.37 | 124.67 | 130.08 | 161.79 | 169.08 | +45.27% / +29.77% |
+| `mrx8024-8M-ammo` | 125.25 | 147.63 | 152.56 | 216.12 | 220.97 | +72.55% / +46.39% |
+| `mrx8024-8M-prom` | 47.44 | 58.00 | 60.86 | 71.01 | 72.28 | +49.70% / +22.42% |
+| **Geomean vs `glibc`** | — | **+18.01%** | **+22.60%** | **+52.14%** | **+56.05%** | — |
+| **Geomean vs `mimalloc`** | — | — | **+3.88%** | **+28.91%** | **+32.23%** | — |
 
-| Save | `main` UPS | Full UPS | Full vs `main` |
-| :--- | ---: | ---: | ---: |
-| `clux-5M-prom-106` | 62.27 | 64.16 | +3.04% |
-| `dmb_abucnasty_2026_08_28` | 90.14 | 98.43 | +9.20% |
-| `mrx8024-8M-ammo` | 102.55 | 125.04 | +21.93% |
-| `mrx8024-8M-prom` | 40.42 | 43.11 | +6.64% |
-| **Geometric mean gain** | — | — | **+9.98%** |
+### Linux on AMD Ryzen 5 5500 (`2×1500` ticks)
 
-Experiment 23 included stock Factorio only on Intel. The [earlier Linux allocator benchmarks](https://github.com/rsttls/factorio_alloc/blob/2.1.28/docs/BENCHMARKS.md) compare falloc with glibc and mimalloc on both CPUs.
+| Save | `glibc` | `mimalloc` (4G HP) | `falloc` | `FA_ALL_OPT=1` | `ALL_OPT + RELAXED` | `ALL_OPT` vs `glibc` / `mimalloc` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Megabase_600_Nauvis_done` | 77.45 | 90.50 | 95.12 | 120.32 | 121.89 | +55.35% / +32.95% |
+| `clux-5M-prom-106` | 48.93 | 58.64 | 61.05 | 68.50 | 69.38 | +40.01% / +16.82% |
+| `dmb_abucnasty_2026_08_28` | 71.24 | 81.91 | 86.40 | 109.78 | 112.18 | +54.10% / +34.03% |
+| `mrx8024-8M-ammo` | 76.59 | 93.65 | 98.85 | 144.95 | 144.46 | +89.25% / +54.79% |
+| `mrx8024-8M-prom` | 31.69 | 37.97 | 39.74 | 46.16 | 46.75 | +45.64% / +21.58% |
+| **Geomean vs `glibc`** | — | **+18.72%** | **+24.63%** | **+56.00%** | **+57.77%** | — |
+| **Geomean vs `mimalloc`** | — | — | **+4.98%** | **+31.40%** | **+32.90%** | — |
 
 ## Compatibility
 
@@ -68,6 +72,11 @@ This is experimental software. Test on a copy of your save before adopting it fo
 
 ## Quick start
 
+Two proxy DLL variants are provided:
+
+- **`version.dll`** — enables `FA_ALL_OPT=1` by default and preserves vanilla Factorio determinism (simulation checksums match unmodded Factorio).
+- **`version_relaxed.dll`** — enables `FA_ALL_OPT=1` and `FA_RELAXED=1` by default (rename to `version.dll` before installing). The relaxed optimizations change Factorio determinism, so simulation checksums differ from vanilla (still self-deterministic across runs; intended for singleplayer or multiplayer where every peer uses the same relaxed preset, not vanilla multiplayer). See [self-determinism and relaxed optimizations](docs/CONFIGURATION.md#self-determinism-and-relaxed-optimizations).
+
 ### Building
 
 With MinGW-w64 and GNU Make, run the following in a Bash shell. If your compiler is named `gcc`, use `make CC=gcc` for the last step.
@@ -78,13 +87,13 @@ cd factorio_alloc_windows
 make
 ```
 
-This produces `version.dll`, `version_relaxed.dll` and `factorio_alloc.dll`, optimized for the build machine. Use **`version.dll`** (vanilla-exact `FA_ALL_OPT=1`) or **`version_relaxed.dll`** (`FA_ALL_OPT=1` + `FA_RELAXED=1`, rename to `version.dll` before installing).
+This produces `version.dll`, `version_relaxed.dll` and `factorio_alloc.dll`, optimized for the build machine.
 
 ### Installing (standalone or Steam)
 
 1. Close Factorio and locate its `bin\x64` directory. For Steam, browse the game's installed files.
-2. Copy `version.dll` next to `factorio.exe`. If a different proxy already occupies that path, back it up first.
-3. Launch Factorio normally. The full preset is on by default, with no Steam launch options or environment variables required.
+2. Copy `version.dll` next to `factorio.exe` (or copy `version_relaxed.dll` and rename it to `version.dll`). If a different proxy already occupies that path, back it up first.
+3. Launch Factorio normally. The selected preset (`FA_ALL_OPT=1`, or `FA_ALL_OPT=1` + `FA_RELAXED=1` for `version_relaxed.dll`) is on by default, with no Steam launch options or environment variables required.
 
 ### Running with the allocator alone
 
