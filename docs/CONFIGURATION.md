@@ -59,7 +59,7 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 | :--- | :---: | :--- |
 | `FA_ALL_OPT` | `1` | Request the twelve modes below. `FA_OPT_ALL` is an alias with lower priority. Setting this to `0` changes each optimization mode’s default to `0`. Individual values still take precedence. |
 | `FA_CB_OPT` | `2` AMD, `1` elsewhere | Control behavior updates (`0` native, `1` temporal prefetch, `2` non-temporal body prefetch, `3` batching alone). See [control behavior prefetching](INTERNALS.md#control-behavior-prefetching-fa_cb_opt). |
-| `FA_CB_SKIP` | `3` | Skip quiet circuit updates at their original dispatch positions. Requires an active `FA_CB_OPT` worker. |
+| `FA_CB_SKIP` | `3` (`1` w/ `FA_RELAXED`) | Skip quiet circuit updates (`0` off, `1` relaxed two-segment without merge copy, `2` diagnostic shadow verifier, `3` vanilla-exact sorted merge). Requires an active `FA_CB_OPT` worker. |
 | `FA_CB_PREFETCHW` | `1` | Allow the guarded state write hint in mode `2` on supported CPUs. |
 | `FA_CB_BATCH` | `64` | Maximum behaviors claimed at a time (clamped to `8`–`128`). |
 | `FA_CB_D1` | `16` | Stage 0 lookahead distance in behaviors. |
@@ -79,7 +79,21 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 | `FA_AC_BLEND` | `2` | Limit collector arm scratch arrays to the rows the native selector can use. |
 | `FA_AC_NURBS` | `1` | Evaluate quadratic collector arm points and tangents together. |
 
-For `FA_CB_SKIP`, `FA_EOL_WIN`, `FA_CHART_BATCH`, `FA_AC_BLEND` and `FA_AC_NURBS`, Windows supports only the listed mode and `0` (off). Other values disable that feature. These five modes require a matching 2.1.28 code section. See [activation fields](TROUBLESHOOTING.md#compatibility-and-diagnostics).
+### Self-determinism and relaxed optimizations
+
+Standard `version.dll` preserves **vanilla-exact determinism**: every tick produces the same simulation checksum as unmodded Factorio.
+
+`version_relaxed.dll` (built with `-DFA_DEFAULT_RELAXED=1`) enables `FA_ALL_OPT=1` and `FA_RELAXED=1` by default for Factorio. Rename it to `version.dll` next to `factorio.exe`. You can also enable the same preset on the standard DLL by setting `FA_RELAXED=1`, or turn it off on `version_relaxed.dll` with `FA_RELAXED=0`.
+
+Relaxed modes trade vanilla checksum compatibility for extra UPS while remaining **self-deterministic** (repeated runs on the same save produce identical checksums; address-independent modes also match across Standalone/Steam and Intel/AMD).
+
+| Variable | Default | Vanilla checksum | Self-deterministic | Description |
+| :--- | :---: | :---: | :---: | :--- |
+| `FA_RELAXED` | `0` (`1` in `version_relaxed.dll`) | No | Yes | Enables the self-deterministic relaxed preset (`FA_CB_SKIP=1`, `FA_EOL_SORT=7`). Explicit flags override in either direction. |
+| `FA_EOL_SORT` | `0` (`7` w/ `FA_RELAXED`) | No | Modes 4, 7, 8, 9: Yes (address-independent)<br>Modes 1, 2, 3, 5, 6: Address-dependent | Periodic staggered `EntityOrderList` radix sort. `0` off, `1` inserters by node address, `2` all 8 lists by node address, `3` inserters by target + node address (other 7 by address), `4` all 8 by 2D Morton (`pos.x, pos.y`), `5` all 8 by chunk Morton + node address, `6` diagnostic (mode 2 + QPC timing and inversion counters), `7` row-major `(cx, cy) + unitNumber` (skips Projectile and Radar; Asteroid uses position tie-break), `8` `unitNumber` only (skips Projectile and Radar), `9` row-major `(cy, cx) + unitNumber` (skips Projectile and Radar). |
+| `FA_EOL_SORT_PERIOD` | `64` | — | Yes | Ticks between staggered sorts per list (clamped to `1`–`4096`). |
+
+For `FA_EOL_WIN`, `FA_CHART_BATCH`, `FA_AC_BLEND` and `FA_AC_NURBS`, Windows supports only the listed mode and `0` (off). Other values disable that feature. These modes and `FA_CB_SKIP` / `FA_EOL_SORT` require a matching 2.1.28 code section. See [activation fields](TROUBLESHOOTING.md#compatibility-and-diagnostics).
 
 The control behavior lookaheads are nonnegative and clamped to `D1 >= D2 >= D3`. Batches of length `D1` or less skip the pipeline.
 
@@ -96,6 +110,6 @@ The proxy normally skips allocator initialization and import hooks in other prog
 ## Differences from the Linux version
 
 - The [Linux 2.1.28 branch](https://github.com/rsttls/factorio_alloc/tree/2.1.28) requires an explicit `FA_ALL_OPT=1`. Windows selects it automatically for Factorio.
-- Both presets select control behavior prefetching by CPU vendor. Windows keeps ordered dispatch and omits the Linux experimental relaxed modes.
+- Both presets select control behavior prefetching by CPU vendor. Windows offers `FA_RELAXED=1` (`FA_CB_SKIP=1`, `FA_EOL_SORT=7`) via environment variable or the prebuilt `version_relaxed.dll`. Linux-only relaxed/experimental features such as `FA_EN_LAZY` are not ported on this branch.
 - Windows uses a DLL proxy and PE exception data. The Linux options `FA_HUGE_TEXT` and `FA_INHERIT` do not apply.
 - Windows uses `FA_TRIM` to return idle pages automatically. The Linux game calls `malloc_trim`.

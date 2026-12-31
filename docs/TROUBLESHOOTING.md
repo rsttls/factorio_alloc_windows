@@ -20,13 +20,14 @@ After a normal exit, check `fa-stats.txt` for `[FA-WIN]` lines. The DLL sends th
 | `sym=1(... entries)` | Function grouping is requested. A positive entry count means a grouping table is available. |
 | `cb=2(b=64,16/10/4,on=1)` or `cb=1(...,on=1)` | The default worker is mode 2 on AMD and mode 1 elsewhere. |
 | `cbw=1` | The state write hint is active. `cbm:beg` starts the decoded layout. |
-| `opts: all=1` | The preset is enabled. Individual overrides may change the following modes. |
+| `opts: all=1 rel=0` | The vanilla-exact preset is enabled. `rel=1` indicates `FA_RELAXED=1` (or `version_relaxed.dll`). Individual overrides may change the following modes. |
 | `en=1(on=1)` | The shared AVX2 demand hooks installed. The `on` field can be 1 even with `FA_EN_OPT=0`. |
 | `ensp=1(on=1,th=25)` | Sparse replay installed with a 25% threshold. |
 | `enw=1(on=1,min=4096)` | Parallel demand is active with the default source threshold. |
 | `eol=2(n=8)` | All eight selected entity loops installed. |
+| `eols=7(on=1,p=64)` | Relaxed `EntityOrderList` radix sort is active (`on=1` after the first sort runs). |
 | `radar=1(on=1)` and `rscan=4(on=1)` | Both BMI2 radar hooks installed. |
-| `cbsk=3(on=1)` | Ordered quiet behavior skipping installed. |
+| `cbsk=3(on=1)` | Ordered quiet behavior skipping installed (`cbsk=1(on=1)` in relaxed mode). |
 | `eolw=4(on=1)` | Inserter window installed. |
 | `chart=1(on=1)` | Both chart request and queue hooks installed. |
 | `acb=2(on=1)` and `acn=1(on=1)` | Collector arm blend and spline hooks installed. |

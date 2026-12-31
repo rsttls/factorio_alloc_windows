@@ -78,7 +78,7 @@ cd factorio_alloc_windows
 make
 ```
 
-This produces `version.dll` and `factorio_alloc.dll`, optimized for the build machine. Use the **`version.dll`** proxy for the installation below.
+This produces `version.dll`, `version_relaxed.dll` and `factorio_alloc.dll`, optimized for the build machine. Use **`version.dll`** (vanilla-exact `FA_ALL_OPT=1`) or **`version_relaxed.dll`** (`FA_ALL_OPT=1` + `FA_RELAXED=1`, rename to `version.dll` before installing).
 
 ### Installing (standalone or Steam)
 
@@ -120,7 +120,7 @@ The Windows preset requests these settings at startup.
 - `FA_CHART_BATCH=1` handles pending chart requests and removes consecutive clean entries with BMI2.
 - `FA_AC_BLEND=2` and `FA_AC_NURBS=1` reduce the work needed to move asteroid collector arms.
 
-The five new modes require the exact supported 2.1.28 Win64 executable layout. Check `FA_STATS=1` for `cbsk`, `eolw`, `chart`, `acb` and `acn`. The Windows preset excludes relaxed modes.
+The five new modes require the exact supported 2.1.28 Win64 executable layout (both Standalone and Steam). Check `FA_STATS=1` or `%TEMP%\falloc\latest.log` for `cbsk`, `eolw`, `chart`, `acb` and `acn`. The standard `version.dll` excludes relaxed modes; use `version_relaxed.dll` (renamed to `version.dll`) or `FA_RELAXED=1` to enable `FA_CB_SKIP=1` and `FA_EOL_SORT=7`.
 
 Individual variables override either value of `FA_ALL_OPT`. For example, `FA_RADAR_SCAN=0` keeps chart lookup optimization and leaves sector selection to Factorio.
 

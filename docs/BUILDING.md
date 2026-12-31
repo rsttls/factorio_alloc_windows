@@ -11,8 +11,8 @@ Use the `2.1.28` branch only with Factorio 2.1.28 on x86-64 Windows. Build from 
 On Linux with the MinGW-w64 cross-compiler, use the following commands.
 
 ```bash
-make            # version.dll and factorio_alloc.dll for the build machine
-make portable   # both libraries in portable/, targeting x86-64-v3
+make            # version.dll, version_relaxed.dll and factorio_alloc.dll for the build machine
+make portable   # all three libraries in portable/, targeting x86-64-v3
 ```
 
 In an MSYS2 UCRT64 or MINGW64 shell where the compiler is named `gcc`, use `make CC=gcc` and `make portable CC=gcc`. To compile just the proxy directly, run this command in that shell.
@@ -29,6 +29,7 @@ In an x64 Native Tools Command Prompt for Visual Studio with the Windows SDK ins
 
 ```bat
 cl /O2 /GL /MT /LD /DFA_PROXY_VERSION factorio_alloc_windows.c /Fe:version.dll
+cl /O2 /GL /MT /LD /DFA_PROXY_VERSION /DFA_DEFAULT_RELAXED=1 factorio_alloc_windows.c /Fe:version_relaxed.dll
 cl /O2 /GL /MT /LD factorio_alloc_windows.c /Fe:factorio_alloc.dll
 ```
 
