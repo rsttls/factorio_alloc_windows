@@ -390,7 +390,7 @@ static void install_process_hooks(void) {
             if (hm) hook_module_iat(hm, allocs);
         }
     }
-    if (!fa_2128 && (cfg_chart_batch || cfg_ac_nurbs || cfg_ac_blend || cfg_eol_win || cfg_cb_skip)) fa_2128 = fa_match_2128();
+    if (!fa_2128 && (cfg_chart_batch || cfg_ac_nurbs || cfg_ac_blend || cfg_eol_win || cfg_cb_skip || cfg_eol_sort)) fa_2128 = fa_match_2128();
     install_cbm_worker();
     install_cb_skip_detours();
     install_en_detours();

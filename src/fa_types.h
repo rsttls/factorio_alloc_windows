@@ -295,6 +295,18 @@ typedef struct {
 } FaEnInfo;
 
 // Discovered EntityOrderList::update info for FA_EOL_OPT
+enum {
+    EOL_IDX_INSERTER   = 0,
+    EOL_IDX_ASSEMBLER  = 1,
+    EOL_IDX_FURNACE    = 2,
+    EOL_IDX_LAB        = 3,
+    EOL_IDX_ASTEROID   = 4,
+    EOL_IDX_PROJECTILE = 5,
+    EOL_IDX_ACOLL      = 6,
+    EOL_IDX_RADAR      = 7,
+    EOL_NUM_BRIDGES    = 8
+};
+
 typedef struct {
     uintptr_t addr;
     uint32_t  func_len;
@@ -304,6 +316,14 @@ typedef struct {
     uint32_t  ast_helper_len;
     int       valid;
 } FaEolInfo;
+
+typedef struct {
+    uint32_t pos_x_off;
+    uint32_t pos_y_off;
+    uint32_t unit_num_off;
+    uint8_t  valid;
+    uint8_t  ins_tgt_valid;
+} FaEolPosInfo;
 
 typedef struct {
     uintptr_t inserter_upd;
@@ -438,7 +458,9 @@ static int               en_window_par_active;
 
 static FaEolInfo         fa_eol;
 static FaEolSyms         fa_eol_syms;
+static FaEolPosInfo      fa_eol_pos;
 static int               eol_opt_count;
+static int               eol_sort_active;
 
 static FaRadarInfo       fa_radar;
 static int               radar_opt_active;
@@ -484,7 +506,12 @@ static int               cfg_cb_batch     = 64; // 8..128
 static int               cfg_cb_d1        = 16;
 static int               cfg_cb_d2        = 10;
 static int               cfg_cb_d3        = 4;
+#ifndef FA_DEFAULT_RELAXED
+#define FA_DEFAULT_RELAXED 0
+#endif
+
 static int               cfg_all_opt      = 0;
+static int               cfg_relaxed      = 0;
 static int               cfg_en_opt       = 0;
 static int               cfg_en_sparse    = 0;
 static int               cfg_en_sparse_thresh = 25;
@@ -493,6 +520,8 @@ static int               cfg_en_window_min = 4096;
 static int               cfg_eol_opt      = 0;
 static int               cfg_eol_win;
 static int               cfg_eol_mask     = 0;
+static int               cfg_eol_sort     = 0;
+static int               cfg_eol_sort_period = 64;
 static int               cfg_radar_opt    = 0;
 static int               cfg_radar_scan   = 0;
 static int               cfg_stats        = 0;

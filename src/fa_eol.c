@@ -11,18 +11,6 @@
 //   Prefetch base `e` is still Entity* (node - 0xb8 or -0x88 for Projectile).
 // ============================================================================
 
-enum {
-    EOL_IDX_INSERTER   = 0,
-    EOL_IDX_ASSEMBLER  = 1,
-    EOL_IDX_FURNACE    = 2,
-    EOL_IDX_LAB        = 3,
-    EOL_IDX_ASTEROID   = 4,
-    EOL_IDX_PROJECTILE = 5,
-    EOL_IDX_ACOLL      = 6,
-    EOL_IDX_RADAR      = 7,
-    EOL_NUM_BRIDGES    = 8
-};
-
 typedef struct {
     uintptr_t entry_addr;
     uintptr_t exit_addr;
@@ -281,6 +269,7 @@ FA_INLINE void eol_second_hop(const uint8_t *e) {
 
 static uint32_t __cdecl fa_eol_inserter_window(void *sent, void **it) {
     eol_ent_upd_fn update = (eol_ent_upd_fn)fa_eol_syms.inserter_upd;
+    if (FA_UNLIKELY(cfg_eol_sort > 0)) eol_sort_maybe(sent, EOL_IDX_INSERTER, 0xb8U);
     void *cur = *(void *const *)sent;
     *it = cur;
     uint32_t count = 0;
@@ -320,6 +309,7 @@ static uint32_t __cdecl fa_eol_inserter_window(void *sent, void **it) {
 
 static inline uint32_t eol_inserter_impl(void *sent, void **iter_ptr, int deep) {
     eol_ent_upd_fn upd = (eol_ent_upd_fn)fa_eol_syms.inserter_upd;
+    if (FA_UNLIKELY(cfg_eol_sort > 0)) eol_sort_maybe(sent, EOL_IDX_INSERTER, 0xb8U);
     void *cur = *(void *const *)sent;
     *iter_ptr = cur;
     uint32_t count = 0;
@@ -381,6 +371,7 @@ static uint32_t __cdecl fa_eol_inserter_d2(void *s, void **it) { return eol_inse
 static uint32_t __cdecl fa_eol_inserter_d3(void *s, void **it) { return eol_inserter_impl(s, it, 1); }
 
 static inline uint32_t eol_assembler_impl(void *sent, void **iter_ptr, int deep) {
+    if (FA_UNLIKELY(cfg_eol_sort > 0)) eol_sort_maybe(sent, EOL_IDX_ASSEMBLER, 0xb8U);
     void *cur = *(void *const *)sent;
     *iter_ptr = cur;
     uint32_t count = 0;
@@ -444,6 +435,7 @@ static uint32_t __cdecl fa_eol_assembler_d3(void *s, void **it) { return eol_ass
 
 static inline uint32_t eol_furnace_impl(void *sent, void **iter_ptr, int deep) {
     eol_ent_upd_fn upd = (eol_ent_upd_fn)fa_eol_syms.crafting_upd;
+    if (FA_UNLIKELY(cfg_eol_sort > 0)) eol_sort_maybe(sent, EOL_IDX_FURNACE, 0xb8U);
     void *cur = *(void *const *)sent;
     *iter_ptr = cur;
     uint32_t count = 0;
@@ -504,7 +496,8 @@ static uint32_t __cdecl fa_eol_furnace_d2(void *s, void **it) { return eol_furna
 static uint32_t __cdecl fa_eol_furnace_d3(void *s, void **it) { return eol_furnace_impl(s, it, 1); }
 
 static inline uint32_t eol_simple_impl(void *sent, void **iter_ptr, eol_ent_upd_fn upd,
-                                       size_t node_off, int deep) {
+                                       int eol_idx, size_t node_off, int deep) {
+    if (FA_UNLIKELY(cfg_eol_sort > 0)) eol_sort_maybe(sent, eol_idx, (uint32_t)node_off);
     void *cur = *(void *const *)sent;
     *iter_ptr = cur;
     uint32_t count = 0;
@@ -551,16 +544,16 @@ static inline uint32_t eol_simple_impl(void *sent, void **iter_ptr, eol_ent_upd_
     return count;
 }
 
-static uint32_t __cdecl fa_eol_lab_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.lab_upd, 0xb8, 0); }
-static uint32_t __cdecl fa_eol_lab_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.lab_upd, 0xb8, 1); }
-static uint32_t __cdecl fa_eol_asteroid_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.asteroid_upd, 0xb8, 0); }
-static uint32_t __cdecl fa_eol_asteroid_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.asteroid_upd, 0xb8, 1); }
-static uint32_t __cdecl fa_eol_projectile_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.projectile_upd, 0x88, 0); }
-static uint32_t __cdecl fa_eol_projectile_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.projectile_upd, 0x88, 1); }
-static uint32_t __cdecl fa_eol_acoll_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.acoll_upd, 0xb8, 0); }
-static uint32_t __cdecl fa_eol_acoll_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.acoll_upd, 0xb8, 1); }
-static uint32_t __cdecl fa_eol_radar_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, 0xb8, 0); }
-static uint32_t __cdecl fa_eol_radar_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, 0xb8, 1); }
+static uint32_t __cdecl fa_eol_lab_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.lab_upd, EOL_IDX_LAB, 0xb8, 0); }
+static uint32_t __cdecl fa_eol_lab_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.lab_upd, EOL_IDX_LAB, 0xb8, 1); }
+static uint32_t __cdecl fa_eol_asteroid_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.asteroid_upd, EOL_IDX_ASTEROID, 0xb8, 0); }
+static uint32_t __cdecl fa_eol_asteroid_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.asteroid_upd, EOL_IDX_ASTEROID, 0xb8, 1); }
+static uint32_t __cdecl fa_eol_projectile_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.projectile_upd, EOL_IDX_PROJECTILE, 0x88, 0); }
+static uint32_t __cdecl fa_eol_projectile_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.projectile_upd, EOL_IDX_PROJECTILE, 0x88, 1); }
+static uint32_t __cdecl fa_eol_acoll_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.acoll_upd, EOL_IDX_ACOLL, 0xb8, 0); }
+static uint32_t __cdecl fa_eol_acoll_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.acoll_upd, EOL_IDX_ACOLL, 0xb8, 1); }
+static uint32_t __cdecl fa_eol_radar_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, EOL_IDX_RADAR, 0xb8, 0); }
+static uint32_t __cdecl fa_eol_radar_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, EOL_IDX_RADAR, 0xb8, 1); }
 
 static void build_eol_bridge(const FaEolBridge *b, void *c_loop_fn, uint8_t *br) {
     size_t o = 0;
@@ -662,6 +655,13 @@ static void install_eol_opt_detours(void) {
     if (fa_seal_code(page, 4096) && fa_apply_patches(patches, count)) {
         eol_opt_count = count;
         eol_win_active = window;
+        if (fa_2128 && cfg_eol_sort > 0) {
+            fa_eol_pos.pos_x_off     = 0x50U;
+            fa_eol_pos.pos_y_off     = 0x54U;
+            fa_eol_pos.unit_num_off  = 0xa0U;
+            fa_eol_pos.valid         = 1U;
+            fa_eol_pos.ins_tgt_valid = (fa_eol_syms.inserter_upd == exe_base + ins_upd_rva) ? 1U : 0U;
+        }
         return;
     }
 fail:

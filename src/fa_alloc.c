@@ -84,8 +84,10 @@ static void ensure_init(void) {
         cfg_sym          = env_flag("FA_SYM",          1);
         cfg_trim         = env_flag("FA_TRIM",         1);
         cfg_all_opt      = target_proc && env_flag("FA_ALL_OPT", env_flag("FA_OPT_ALL", preset_default)) > 0;
+        int relaxed_default = (FA_DEFAULT_RELAXED) ? cfg_all_opt : 0;
+        cfg_relaxed      = target_proc && env_flag("FA_RELAXED", relaxed_default) > 0;
         cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? fa_default_cb_mode() : 0) : 0;
-        cfg_cb_skip      = target_proc ? env_flag("FA_CB_SKIP",     cfg_all_opt ? 3 : 0) : 0;
+        cfg_cb_skip      = target_proc ? env_flag("FA_CB_SKIP",      cfg_relaxed ? 1 : (cfg_all_opt ? 3 : 0)) : 0;
         if (cfg_cb_skip < 0 || cfg_cb_skip > 3) cfg_cb_skip = 0;
         cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
         cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);
@@ -100,6 +102,11 @@ static void ensure_init(void) {
         cfg_eol_opt      = target_proc ? env_flag("FA_EOL_OPT",      cfg_all_opt ? 2 : 0) : 0;
         cfg_eol_win      = target_proc ? env_flag("FA_EOL_WIN",     cfg_all_opt ? 4 : 0) : 0;
         if (cfg_eol_win != 4) cfg_eol_win = 0;
+        cfg_eol_sort        = target_proc ? env_flag("FA_EOL_SORT", cfg_relaxed ? 7 : 0) : 0;
+        cfg_eol_sort_period = target_proc ? env_flag("FA_EOL_SORT_PERIOD", 64) : 64;
+        if (cfg_eol_sort < 0 || cfg_eol_sort > 9) cfg_eol_sort = 0;
+        if (cfg_eol_sort_period < 1) cfg_eol_sort_period = 1;
+        if (cfg_eol_sort_period > 4096) cfg_eol_sort_period = 4096;
         {
             char mbuf[32];
             DWORD mn = GetEnvironmentVariableA("FA_EOL_MASK", mbuf, (DWORD)sizeof(mbuf));
@@ -499,13 +506,14 @@ static void on_exit_stats(int is_process_exit) {
         fa_emit_stats_sn(hLog, to_stderr, buf, sizeof(buf), n);
     }
     n = snprintf(buf, sizeof(buf),
-        "[FA-WIN] opts: all=%d en=%d(on=%d) ensp=%d(on=%d,th=%d) enw=%d(on=%d,min=%d) "
-        "eol=%d(n=%d) radar=%d(on=%d) rscan=%d(on=%d) "
+        "[FA-WIN] opts: all=%d rel=%d en=%d(on=%d) ensp=%d(on=%d,th=%d) enw=%d(on=%d,min=%d) "
+        "eol=%d(n=%d) eols=%d(on=%d,p=%d) radar=%d(on=%d) rscan=%d(on=%d) "
         "eolw=%d(on=%d) acb=%d(on=%d) acn=%d(on=%d) chart=%d(on=%d) cbsk=%d(on=%d)\n",
-        cfg_all_opt, cfg_en_opt, en_detour_active,
+        cfg_all_opt, cfg_relaxed, cfg_en_opt, en_detour_active,
         cfg_en_sparse, en_sparse_active, cfg_en_sparse_thresh,
         cfg_en_window, en_window_par_active, cfg_en_window_min,
         cfg_eol_opt, eol_opt_count,
+        cfg_eol_sort, eol_sort_active, cfg_eol_sort_period,
         cfg_radar_opt, radar_opt_active,
         cfg_radar_scan, radar_scan_active,
         cfg_eol_win, eol_win_active, cfg_ac_blend, ac_blend_active,
@@ -524,6 +532,10 @@ static void on_exit_stats(int is_process_exit) {
         }
         if (cfg_cb_skip > 0) {
             fa_cb_skip_format_stats(buf, sizeof(buf));
+            if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
+        }
+        if (cfg_eol_sort > 0) {
+            fa_eol_sort_format_stats(buf, sizeof(buf));
             if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));

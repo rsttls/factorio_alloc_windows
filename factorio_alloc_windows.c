@@ -120,6 +120,7 @@
 #include "src/fa_cb_skip.c"
 #include "src/fa_cb.c"
 #include "src/fa_en.c"
+#include "src/fa_eol_sort.c"
 #include "src/fa_eol.c"
 #include "src/fa_radar.c"
 #include "src/fa_radar_scan.c"
