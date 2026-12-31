@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        compiler: [msvc, mingw]
+        compiler: [msvc, mingw, clang]
         suite: [quick, full, matrix]
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +35,27 @@ jobs:
           make CC=gcc
           make CC=gcc portable
           make -C tests CC=gcc -j"$(nproc)"
+      - name: Setup MSYS2 CLANG64
+        if: matrix.compiler == 'clang'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: mingw-w64-clang-x86_64-clang make
+      - name: Build with Clang
+        if: matrix.compiler == 'clang'
+        shell: msys2 {0}
+        run: |
+          make CC=clang
+          make CC=clang portable
+          make -C tests CC=clang -j"$(nproc)"
+      - name: Verify Clang -fms-extensions path
+        if: matrix.compiler == 'clang' && matrix.suite == 'quick'
+        shell: msys2 {0}
+        run: |
+          clang -O3 -march=native -fms-extensions -Wall -Wextra -Werror -shared tests/lib/fa_testing.c -o tests/build/fa_test_ms.dll
+          FA_FORCE_INIT=1 FA_POOL_GB=-1 FA_TEST_LIB=fa_test_ms.dll ./tests/build/unwrap_caller.exe
+          rm -f tests/build/fa_test_ms.dll
       - name: Run
         shell: bash
         run: bash tests/run.sh ${{ matrix.suite }}
