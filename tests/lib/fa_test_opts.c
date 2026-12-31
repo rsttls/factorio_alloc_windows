@@ -372,6 +372,7 @@ static void WINAPI test_split_finish_cb(void *out, size_t start) {
 }
 
 static int test_cb_skip(void) {
+    uintptr_t saved_exe_base = exe_base;
     static uint8_t b[1024], net[64], proto[2048], ent[256], es[64];
     static uintptr_t vtable[10];
     static const uint32_t generic_vts[8] = {
@@ -541,6 +542,7 @@ static int test_cb_skip(void) {
     for (int i = 64; i < 72; ++i) OPT_CHECK(*(double *)(ess[i] + 32) == 10.0);
 
     // Verify skip_mode == 1 single-loop split_buf across a batch boundary (20 always + 24 woken, batch 32)
+    exe_base = saved_exe_base;
     {
         static uintptr_t split_vt[4];
         static TestSplitItem split_objs[44];
@@ -560,10 +562,11 @@ static int test_cb_skip(void) {
         int saved_act_tick = cb_skip.active_tick;
 
         memset(mock_cbm, 0, sizeof(mock_cbm));
-        split_vt[0] = (uintptr_t)test_split_item_cb;
+        split_vt[0] = 0; // locator slot read by vt[-1]
         split_vt[1] = (uintptr_t)test_split_item_cb;
+        split_vt[2] = (uintptr_t)test_split_item_cb;
         for (int i = 0; i < 44; ++i) {
-            split_objs[i].vt = split_vt;
+            split_objs[i].vt = split_vt + 1;
             split_objs[i].id = (uint32_t)i;
             if (i < 20) split_alw[i] = &split_objs[i];
             else split_wok[i - 20] = &split_objs[i];
@@ -597,6 +600,7 @@ static int test_cb_skip(void) {
         cfg_cb_d3            = 4;
 
         fa_cbm_update_full_t0(mock_cbm, 0);
+        memset(cb_vt_cache, 0, sizeof(cb_vt_cache));
 
         int ok = (test_split_count == 44U && test_split_finish_count == 3U);
         for (uint32_t i = 0; ok && i < 44U; ++i) {
@@ -624,6 +628,7 @@ static int test_cb_skip(void) {
     }
     memset(&cb_skip, 0, sizeof(cb_skip));
     memset(&fa_cb_skip, 0, sizeof(fa_cb_skip));
+    exe_base = saved_exe_base;
     return 0;
 }
 

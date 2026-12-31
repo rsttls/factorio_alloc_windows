@@ -51,6 +51,7 @@ static const uint8_t *exe_find_value(uintptr_t from, uint64_t value, uint32_t si
 // Complete object locator, the RTTI record in front of a vtable
 #define RTTI_LOCATOR_BYTES 24U
 FA_INLINE int exe_is_locator(uintptr_t loc) {
+    if (!exe_base) return 0;
     uintptr_t rva = loc - exe_base;
     if (rva >= exe_image_size || exe_image_size - rva < RTTI_LOCATOR_BYTES || (rva & 3U) != 0) return 0;
     const uint8_t *p = (const uint8_t *)loc;
