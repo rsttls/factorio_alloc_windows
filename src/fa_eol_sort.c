@@ -264,7 +264,7 @@ static int eol_sort_list_impl(void *sent_v, int eol_idx, uint32_t node_off, int 
 
 static void eol_sort_maybe(void *sent, int eol_idx, uint32_t node_off) {
     const int mode = cfg_eol_sort;
-    if (mode <= 0 || !sent) return;
+    if (mode <= 0 || !sent || (unsigned)eol_idx >= EOL_NUM_BRIDGES) return;
     if (mode == 1 && eol_idx != EOL_IDX_INSERTER) return;
     if (mode >= 7 && mode <= 9 &&
         (eol_idx == EOL_IDX_PROJECTILE || eol_idx == EOL_IDX_RADAR)) return;
@@ -280,7 +280,7 @@ static void eol_sort_maybe(void *sent, int eol_idx, uint32_t node_off) {
     if (!map) return;
     // Use the same stagger as the 19-list Linux schedule across reloads.
     uint64_t phase = 19ULL * fa_read_u32(surface + 0x28) + (unsigned)eol_idx;
-    if ((fa_read_u64(map + 0x1a8) + phase) % (unsigned)cfg_eol_sort_period) return;
+    if ((fa_read_u64(map + 0x1b0) + phase) % (unsigned)cfg_eol_sort_period) return;
 
     eol_sort_in_progress = 1;
     if (mode == 6) {

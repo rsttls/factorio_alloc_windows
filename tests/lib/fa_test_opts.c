@@ -779,10 +779,10 @@ static int test_eol_sort(void) {
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
     OPT_CHECK(sort_stat_sorts == s_before + 1U);
     test_eol_link(&sent, ents, N, 0xb8U, perm);
-    map[0x1a8] = 1;
+    map[0x1b0] = 1;
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
     OPT_CHECK(sort_stat_sorts == s_before + 1U); // skipped by period
-    map[0x1a8] = 0;
+    map[0x1b0] = 0;
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
     OPT_CHECK(sort_stat_sorts == s_before + 2U);
     OPT_CHECK(test_eol_verify_order(&sent, N, EOL_IDX_INSERTER, 0xb8U, 7, (uintptr_t)pool_base));
