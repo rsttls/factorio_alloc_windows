@@ -976,8 +976,42 @@ static int test_craft_flow(void) {
     return 0;
 }
 
+static unsigned test_orbit_calls;
+static uint32_t test_orbit_native(const uint8_t *point, const uintptr_t *items) {
+    (void)point;
+    test_orbit_calls++;
+    return *(uint32_t *)items[0];
+}
+
+static int test_orbit_slots(void) {
+    uint8_t point[0x1d0] = {0};
+    uint64_t data[8] = { 7 };
+    uintptr_t items[] = { (uintptr_t)data, (uintptr_t)(data + 8) };
+    OrbitCount saved = orbit_native;
+    int mode = cfg_orbit_slots;
+    orbit_native = test_orbit_native;
+    cfg_orbit_slots = 1;
+    test_orbit_calls = 0;
+    orbit_enter();
+    OPT_CHECK(orbit_count(point, items) == 7 && orbit_count(point, items) == 7);
+    OPT_CHECK(test_orbit_calls == 1);
+    data[0]++;
+    OPT_CHECK(orbit_count(point, items) == 8);
+    orbit_enter();
+    OPT_CHECK(orbit_count(point, items) == 8);
+    orbit_leave();
+    orbit_leave();
+    orbit_enter();
+    OPT_CHECK(orbit_count(point, items) == 8 && test_orbit_calls == 4);
+    orbit_leave();
+    cfg_orbit_slots = mode;
+    orbit_native = saved;
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_orbit_slots();
     if (!err) err = test_craft_flow();
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();

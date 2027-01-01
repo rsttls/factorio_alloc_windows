@@ -127,6 +127,7 @@
 #include "src/fa_ac.c"
 #include "src/fa_chart_batch.c"
 #include "src/fa_craft_flow.c"
+#include "src/fa_orbit_slots.c"
 #include "src/fa_alloc.c"
 #include "src/fa_hooks.c"
 #include "src/fa_dll.c"

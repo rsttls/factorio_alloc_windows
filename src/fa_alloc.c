@@ -128,6 +128,8 @@ static void ensure_init(void) {
         if (cfg_chart_batch != 1) cfg_chart_batch = 0;
         cfg_craft_flow = target_proc ? env_flag("FA_CRAFT_FLOW", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_craft_flow < 0 || cfg_craft_flow > 2) cfg_craft_flow = 0;
+        cfg_orbit_slots = target_proc ? env_flag("FA_ORBIT_SLOTS", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_orbit_slots < 0 || cfg_orbit_slots > 2) cfg_orbit_slots = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -546,6 +548,12 @@ static void on_exit_stats(int is_process_exit) {
             n = snprintf(buf, sizeof(buf), "[FA CRAFT_FLOW] mode=%d on=%d hits=%u misses=%u checks=%u mism=%u\n",
                          cfg_craft_flow, craft_flow_active, cflow_stats.hits, cflow_stats.misses,
                          cflow_stats.checks, cflow_stats.mism);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
+        if (cfg_orbit_slots) {
+            n = snprintf(buf, sizeof(buf), "[FA ORBIT_SLOTS] mode=%d on=%d updates=%u hits=%u misses=%u bypass=%u checks=%u mism=%u\n",
+                         cfg_orbit_slots, orbit_active, orbit_stats.updates, orbit_stats.hits,
+                         orbit_stats.misses, orbit_stats.bypass, orbit_stats.checks, orbit_stats.mismatch);
             fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
