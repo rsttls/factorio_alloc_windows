@@ -1085,8 +1085,25 @@ static int test_craft_step(void) {
     return 0;
 }
 
+static int test_ins_stacks(void) {
+    uint8_t ins[0x168] = {0}, slots[24 * 10] = {0};
+    const uint8_t *last = NULL;
+    int saved = cfg_ins_stacks;
+    cfg_ins_stacks = 1;
+    slots[4] = 3;
+    OPT_CHECK(isk_search(slots + sizeof(slots), slots, &last, ins) == slots + 24);
+    ins[ISK_HAND] = 3;
+    for (unsigned i = 1; i < 10; ++i) slots[24 * i + 4] = 1;
+    OPT_CHECK(isk_search(slots + sizeof(slots), slots, &last, ins) == slots + 24);
+    slots[24 * 3 + 8] = 1;
+    OPT_CHECK(isk_search(slots + sizeof(slots), slots, &last, ins) == slots + 96);
+    cfg_ins_stacks = saved;
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_ins_stacks();
     if (!err) err = test_craft_step();
     if (!err) err = test_hub_counts();
     if (!err) err = test_craft_items();

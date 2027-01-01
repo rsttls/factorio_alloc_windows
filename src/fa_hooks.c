@@ -390,7 +390,7 @@ static void install_process_hooks(void) {
             if (hm) hook_module_iat(hm, allocs);
         }
     }
-    if (!fa_2128 && (cfg_craft_step || cfg_hub_counts || cfg_craft_items || cfg_orbit_slots || cfg_craft_flow || cfg_chart_batch || cfg_ac_nurbs || cfg_ac_blend || cfg_eol_win || cfg_cb_skip || cfg_eol_sort)) fa_2128 = fa_match_2128();
+    if (!fa_2128 && (cfg_ins_stacks || cfg_craft_step || cfg_hub_counts || cfg_craft_items || cfg_orbit_slots || cfg_craft_flow || cfg_chart_batch || cfg_ac_nurbs || cfg_ac_blend || cfg_eol_win || cfg_cb_skip || cfg_eol_sort)) fa_2128 = fa_match_2128();
     install_cbm_worker();
     install_cb_skip_detours();
     install_en_detours();
@@ -400,6 +400,7 @@ static void install_process_hooks(void) {
     install_chart_batch();
     install_ac_nurbs();
     install_ac_blend();
+    if (fa_2128 && cfg_ins_stacks) ins_stacks_active = ins_stacks_install();
     if (fa_2128 && cfg_craft_step) craft_step_active = cstep_install();
     if (fa_2128 && cfg_hub_counts) hub_counts_active = hub_counts_install();
     if (fa_2128 && cfg_craft_items) craft_items_active = fa_craft_items_install();

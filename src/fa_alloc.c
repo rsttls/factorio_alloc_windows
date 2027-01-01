@@ -136,6 +136,8 @@ static void ensure_init(void) {
         if (cfg_hub_counts < 0 || cfg_hub_counts > 2) cfg_hub_counts = 0;
         cfg_craft_step = target_proc ? env_flag("FA_CRAFT_STEP", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_craft_step < 0 || cfg_craft_step > 2) cfg_craft_step = 0;
+        cfg_ins_stacks = target_proc ? env_flag("FA_INS_STACKS", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_ins_stacks < 0 || cfg_ins_stacks > 2) cfg_ins_stacks = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -579,6 +581,12 @@ static void on_exit_stats(int is_process_exit) {
             n = snprintf(buf, sizeof(buf), "[FA CRAFT_STEP] mode=%d on=%d fast=%llu fallback=%llu checks=%llu mism=%llu\n",
                          cfg_craft_step, craft_step_active, cstep_stats.fast, cstep_stats.fallback,
                          cstep_stats.checks, cstep_stats.mism);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
+        if (cfg_ins_stacks) {
+            n = snprintf(buf, sizeof(buf), "[FA INS_STACKS] mode=%d on=%d scans=%llu stacks=%llu checks=%llu mism=%llu\n",
+                         cfg_ins_stacks, ins_stacks_active, isk_stats.scans, isk_stats.stacks,
+                         isk_stats.checks, isk_stats.mism);
             fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
