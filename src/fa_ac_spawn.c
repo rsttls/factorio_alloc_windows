@@ -81,7 +81,7 @@ static int spn_refresh(FaSpnCopy *c, const uint8_t *platform) {
 }
 
 // Ticks until the chunk enters the range, 0 if it is there already, all ones if never
-FA_INLINE uint64_t spn_ticks(double t, double r2, double vv) {
+static inline uint64_t spn_ticks(double t, double r2, double vv) {
     __m128d root = _mm_set_sd(r2 / vv);
     t -= _mm_cvtsd_f64(_mm_sqrt_sd(root, root));
     if (t != t) return 0U;
