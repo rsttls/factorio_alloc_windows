@@ -126,6 +126,8 @@ static void ensure_init(void) {
         if (cfg_ac_nurbs != 1) cfg_ac_nurbs = 0;
         cfg_chart_batch = target_proc ? env_flag("FA_CHART_BATCH", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_chart_batch != 1) cfg_chart_batch = 0;
+        cfg_craft_flow = target_proc ? env_flag("FA_CRAFT_FLOW", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_craft_flow < 0 || cfg_craft_flow > 2) cfg_craft_flow = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -539,6 +541,12 @@ static void on_exit_stats(int is_process_exit) {
         if (cfg_eol_sort > 0) {
             fa_eol_sort_format_stats(buf, sizeof(buf));
             if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
+        }
+        if (cfg_craft_flow) {
+            n = snprintf(buf, sizeof(buf), "[FA CRAFT_FLOW] mode=%d on=%d hits=%u misses=%u checks=%u mism=%u\n",
+                         cfg_craft_flow, craft_flow_active, cflow_stats.hits, cflow_stats.misses,
+                         cflow_stats.checks, cflow_stats.mism);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));

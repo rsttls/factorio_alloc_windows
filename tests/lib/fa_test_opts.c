@@ -954,8 +954,31 @@ static int test_chart_batch(void) {
     return 0;
 }
 
+static uint8_t *test_flow_find(uint8_t *map, const uint8_t *key) {
+    uint8_t **range = (uint8_t **)map;
+    for (uint8_t *p = range[0]; p < range[1]; p += 16)
+        if (!memcmp(p, key, 3)) return p + 8;
+    return NULL;
+}
+
+static int test_craft_flow(void) {
+    uint8_t pairs[32] = { 7, 0, 1 }, key[4] = { 7, 0, 2, 0xff };
+    uint8_t *range[2] = { pairs, pairs + sizeof(pairs) };
+    memcpy(pairs + 16, key, 3);
+    CraftFlowLookup saved = cflow_native;
+    cflow_native = test_flow_find;
+    OPT_CHECK(cflow_live((uint8_t *)range, key) == pairs + 24);
+    OPT_CHECK(cflow_shadow((uint8_t *)range, key) == pairs + 24);
+    range[0] += 16;
+    OPT_CHECK(cflow_live((uint8_t *)range, key) == pairs + 24);
+    OPT_CHECK(cflow_stats.checks && !cflow_stats.mism);
+    cflow_native = saved;
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_craft_flow();
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();
     if (!err) err = test_eol_sort();
