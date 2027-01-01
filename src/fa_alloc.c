@@ -107,6 +107,11 @@ static void ensure_init(void) {
         cfg_eol_opt      = target_proc ? env_flag("FA_EOL_OPT",      cfg_all_opt ? 2 : 0) : 0;
         cfg_eol_win      = target_proc ? env_flag("FA_EOL_WIN",     cfg_all_opt ? 4 : 0) : 0;
         if (cfg_eol_win != 4) cfg_eol_win = 0;
+        cfg_eol_pred = target_proc ? env_flag("FA_EOL_PRED", cfg_all_opt) : 0;
+        if (cfg_eol_pred < 0 || cfg_eol_pred > 2) cfg_eol_pred = 0;
+        char pred_mask[32];
+        DWORD mask_len = GetEnvironmentVariableA("FA_EOL_PRED_MASK", pred_mask, sizeof(pred_mask));
+        if (mask_len && mask_len < sizeof(pred_mask)) cfg_eol_pred_mask = (int)strtoul(pred_mask, NULL, 0);
         cfg_eol_sort        = target_proc ? env_flag("FA_EOL_SORT", cfg_relaxed ? 7 : 0) : 0;
         cfg_eol_sort_period = target_proc ? env_flag("FA_EOL_SORT_PERIOD", 64) : 64;
         if (cfg_eol_sort < 0 || cfg_eol_sort > 9) cfg_eol_sort = 0;
@@ -552,6 +557,12 @@ static void on_exit_stats(int is_process_exit) {
         if (cfg_cb_skip > 0) {
             fa_cb_skip_format_stats(buf, sizeof(buf));
             if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
+        }
+        if (cfg_eol_pred) {
+            n = snprintf(buf, sizeof(buf), "[FA EOL_PRED] mode=%d mask=0x%x labs=%llu/%llu thrusters=%llu/%llu\n",
+                         cfg_eol_pred, eol_pred_active, eol_pred_hits[3], eol_pred_visits[3],
+                         eol_pred_hits[12], eol_pred_visits[12]);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         if (cfg_eol_sort > 0) {
             fa_eol_sort_format_stats(buf, sizeof(buf));

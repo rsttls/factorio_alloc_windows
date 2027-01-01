@@ -541,6 +541,8 @@ static uint32_t __cdecl fa_eol_acoll_d3(void *s, void **it) { return eol_simple_
 static uint32_t __cdecl fa_eol_radar_d2(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, EOL_IDX_RADAR, 0xb8, 0); }
 static uint32_t __cdecl fa_eol_radar_d3(void *s, void **it) { return eol_simple_impl(s, it, (eol_ent_upd_fn)fa_eol_syms.radar_upd, EOL_IDX_RADAR, 0xb8, 1); }
 
+#include "fa_eol_pred.c"
+
 static void build_eol_bridge(const FaEolBridge *b, void *c_loop_fn, uint8_t *br) {
     size_t o = 0;
     // Win64 ABI: sub rsp, 0x20; mov rcx, sent; mov rdx, iter; movabs rax, fn; call rax; add rsp, 0x20
@@ -629,7 +631,11 @@ static void install_eol_opt_detours(void) {
     };
     uint8_t *page = fa_alloc_exec_page(fa_eol.addr, 4096);
     if (!page) return;
-    FaPatch patches[EOL_NUM_BRIDGES];
+    int predict = fa_2128 && cfg_eol_pred && cfg_eol_opt == 2 &&
+                  fa_eol.addr == exe_base + (steam ? 0x156c070 : 0x156f280);
+    int pred_mask = predict ? (cfg_eol_pred_mask ? cfg_eol_pred_mask : 0x1008) : 0;
+    if ((pred_mask & 8) && (mask & 8)) fns_d2[EOL_IDX_LAB] = (void *)(uintptr_t)fa_eol_lab_pred;
+    FaPatch patches[EOL_NUM_BRIDGES + 1];
     int count = 0;
     for (int i = 0; i < EOL_NUM_BRIDGES; i++) {
         if (!(mask & (1 << i))) continue;
@@ -638,7 +644,16 @@ static void install_eol_opt_detours(void) {
         build_eol_bridge(&br[i], deep ? fns_d3[i] : fns_d2[i], stub);
         patches[count++] = fa_jump_patch(br[i].entry_addr, (uintptr_t)stub);
     }
+    if (pred_mask & 0x1000) {
+        // The inline thruster loop has the same RBX/R12/EDI contract.
+        FaEolBridge thr = {fa_eol.addr + 0x24d0, fa_eol.addr + 0x2537, 1, 0};
+        uint8_t *stub = page + EOL_NUM_BRIDGES * 64;
+        thruster_update = exe_base + (steam ? 0x59d500 : 0x5a1ff0);
+        build_eol_bridge(&thr, (void *)(uintptr_t)fa_eol_thruster_pred, stub);
+        patches[count++] = fa_jump_patch(thr.entry_addr, (uintptr_t)stub);
+    }
     if (fa_seal_code(page, 4096) && fa_apply_patches(patches, count)) {
+        eol_pred_active = pred_mask & (0x1000 | (mask & 8));
         eol_opt_count = count;
         eol_win_active = window;
         if (fa_2128 && cfg_eol_sort > 0) {

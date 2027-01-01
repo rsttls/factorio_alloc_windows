@@ -1101,6 +1101,25 @@ static int test_ins_stacks(void) {
     return 0;
 }
 
+static int test_eol_pred(void) {
+    FaEolPredSlot slot = {0};
+    FaEolPred p;
+    OPT_CHECK(!eol_pred_begin(&p, &slot));
+    slot.wanted = 64;
+    OPT_CHECK(eol_pred_begin(&p, &slot));
+    for (unsigned i = 0; i < 64; i++) p.b[i] = i + 1;
+    eol_pred_end(&p, &slot, 64);
+    OPT_CHECK(eol_pred_begin(&p, &slot));
+    OPT_CHECK(eol_pred_resync(&p, 4, 5) && p.c == 4);
+    OPT_CHECK(!eol_pred_resync(&p, 14, 33));
+    OPT_CHECK(eol_pred_resync(&p, 14, 15) && p.c == 14);
+    eol_pred_end(&p, &slot, 0);
+    OPT_CHECK(slot.prev[0] == 0);
+    eol_pred_unmap(slot.prev, slot.cap);
+    eol_pred_unmap(slot.next, slot.cap);
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
     if (!err) err = test_ins_stacks();
@@ -1112,6 +1131,7 @@ FA_EXPORT int __cdecl fa_test_opts(void) {
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();
     if (!err) err = test_eol_sort();
+    if (!err) err = test_eol_pred();
     if (!err) err = test_cb_skip();
     if (!err) err = test_blend();
     if (!err) err = test_spline();
