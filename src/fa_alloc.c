@@ -127,7 +127,10 @@ static void ensure_init(void) {
             }
         }
         cfg_radar_opt    = target_proc ? env_flag("FA_RADAR_OPT",    cfg_all_opt ? 1 : 0) : 0;
-        cfg_radar_scan   = target_proc ? env_flag("FA_RADAR_SCAN",   cfg_all_opt ? 4 : 0) : 0;
+        cfg_radar_queue = target_proc ? env_flag("FA_RADAR_QUEUE", cfg_all_opt) : 0;
+        if (cfg_radar_queue < 0 || cfg_radar_queue > 2) cfg_radar_queue = 0;
+        cfg_radar_scan = target_proc ? env_flag("FA_RADAR_SCAN", (cfg_all_opt || cfg_radar_queue) ? 4 : 0) : 0;
+        if (cfg_radar_scan != 4) cfg_radar_queue = 0;
         cfg_ac_blend = target_proc ? env_flag("FA_AC_BLEND", cfg_all_opt ? 2 : 0) : 0;
         if (cfg_ac_blend != 2) cfg_ac_blend = 0;
         cfg_ac_nurbs = target_proc ? env_flag("FA_AC_NURBS", cfg_all_opt ? 1 : 0) : 0;
@@ -640,6 +643,12 @@ static void on_exit_stats(int is_process_exit) {
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         fa_radar_format_stats(buf, sizeof(buf));
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
+        if (cfg_radar_queue) {
+            n = snprintf(buf, sizeof(buf), "[FA RADAR_QUEUE] mode=%d on=%d builds=%llu hits=%llu holes=%llu checks=%llu mism=%llu unexpected=%llu\n",
+                         cfg_radar_queue, rq_cache && !rq_disabled, rq_stats.builds, rq_stats.hits,
+                         rq_stats.holes, rq_stats.checks, rq_stats.mismatches, rq_stats.unexpected);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
         fa_radar_scan_format_stats(buf, sizeof(buf));
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
     }

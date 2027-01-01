@@ -347,6 +347,8 @@ static void __cdecl fa_rscan_ordered_pf_live(const uint8_t *chart, const uint8_t
     *out = fa_rscan_ordered_core(grid_addr, ax, ay, bits, words, cx, cy, r, 1);
 }
 
+#include "fa_radar_queue.c"
+
 FA_BMI2_FN
 static void __cdecl fa_rscan_columns_live(const uint8_t *chart, const uint8_t *radar,
                                           uint64_t packed_center, int32_t r,
@@ -361,6 +363,26 @@ static void __cdecl fa_rscan_columns_live(const uint8_t *chart, const uint8_t *r
         out->pos = 0ULL; out->kind = 2ULL; return;
     }
     fa_rscan_fill_axes(cx, cy, l, h, ax, ay);
+    if (rq_cache && fa_atomic_cas_i32(&rq_busy, 0, 1)) {
+        uint64_t pos = 0;
+        int ok = !rq_disabled && rq_select(chart, radar, packed_center, r, grid_addr,
+                                           ax, ay, bits, words, cx, cy, &pos);
+        if (ok && cfg_radar_queue == 1) {
+            out->pos = pos;
+            out->kind = 0;
+        } else {
+            *out = fa_rscan_columns_core(grid_addr, ax, ay, bits, words, l, h, cx, cy, r, 0);
+            if (ok) {
+                rq_stats.checks++;
+                if (out->kind || out->pos != pos) {
+                    rq_stats.mismatches++;
+                    rq_disabled = 1;
+                }
+            }
+        }
+        fa_atomic_store_i32(&rq_busy, 0);
+        return;
+    }
     *out = fa_rscan_columns_core(grid_addr, ax, ay, bits, words, l, h, cx, cy, r, 0);
 }
 
@@ -614,5 +636,6 @@ static void install_radar_scan_detour(void) {
     rscan_diag_tid = 0;
     if (fa_rscan_install_mode(&fa_radar_scan, cfg_radar_scan)) {
         radar_scan_active = 1;
+        if (fa_2128 && cfg_radar_queue && cfg_radar_scan == 4) rq_install();
     }
 }
