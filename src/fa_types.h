@@ -453,6 +453,7 @@ static int               cb_write_active;
 
 static FaEnInfo          fa_en;
 static int               en_detour_active;
+static int               en_lazy_active;
 static int               en_sparse_active;
 static int               en_window_par_active;
 
@@ -516,6 +517,7 @@ static int               cfg_pack_21;
 static uint32_t          refused_promotions;
 static int               cfg_all_opt      = 0;
 static int               cfg_relaxed      = 0;
+static int               cfg_en_lazy, cfg_en_lazy_min;
 static int               cfg_en_opt       = 0;
 static int               cfg_en_sparse    = 0;
 static int               cfg_en_sparse_thresh = 25;

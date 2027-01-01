@@ -103,6 +103,11 @@ static void ensure_init(void) {
         cfg_en_sparse    = target_proc ? env_flag("FA_EN_SPARSE",    cfg_all_opt ? 1 : 0) : 0;
         cfg_en_sparse_thresh = env_flag("FA_EN_SPARSE_THRESH", 25);
         cfg_en_window    = target_proc ? env_flag("FA_EN_WINDOW",    cfg_all_opt ? 1 : 0) : 0;
+        cfg_en_lazy = target_proc ? env_flag("FA_EN_LAZY", cfg_all_opt ? 3 : 0) : 0;
+        if (cfg_en_lazy != 2 && cfg_en_lazy != 3) cfg_en_lazy = 0;
+        cfg_en_lazy_min = env_flag("FA_EN_LAZY_MIN", 64);
+        if (cfg_en_lazy_min < 4) cfg_en_lazy_min = 4;
+        if (cfg_en_lazy_min > 4096) cfg_en_lazy_min = 4096;
         cfg_en_window_min = env_flag("FA_EN_WINDOW_MIN", 4096);
         cfg_eol_opt      = target_proc ? env_flag("FA_EOL_OPT",      cfg_all_opt ? 2 : 0) : 0;
         cfg_eol_win      = target_proc ? env_flag("FA_EOL_WIN",     cfg_all_opt ? 4 : 0) : 0;
@@ -641,6 +646,12 @@ static void on_exit_stats(int is_process_exit) {
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         fa_en_window_format_stats(buf, sizeof(buf));
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
+        if (cfg_en_lazy) {
+            n = snprintf(buf, sizeof(buf), "[FA EN_LAZY] mode=%d on=%d promotions=%llu hits=%llu checks=%llu mism=%llu\n",
+                         cfg_en_lazy, en_lazy_active, en_lazy_promotions, en_lazy_hits,
+                         en_lazy_checks, en_lazy_mismatches);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
         fa_radar_format_stats(buf, sizeof(buf));
         if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         if (cfg_radar_queue) {

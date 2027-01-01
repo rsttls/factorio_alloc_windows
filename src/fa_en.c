@@ -945,6 +945,8 @@ static int en_win_fill_desc(void *g_ptr, EnWinDesc *out) {
     return 1;
 }
 
+#include "fa_en_lazy.c"
+
 static int en_win_sub_should_visit(const uint8_t *g, const uint8_t *sub_obj, const void *node_parent) {
     void *const *sb = *(void *const *const *)(g + fa_en.grp_subs_beg_off);
     void *const *se = *(void *const *const *)(g + fa_en.grp_subs_end_off);
@@ -1103,7 +1105,7 @@ static int fa_esg_gd_window_try(EnSparseCtx *ctx, void *g_ptr, int zero_skip, do
             if ((fa_en.prio_gd_mask >> prio) & 1U) {
                 if (en_win_sub_should_visit((const uint8_t *)cand, sub_obj, node_parent)) {
                     EnWinDesc d;
-                    if (!en_win_fill_desc(cand, &d)) { stop = 1; break; }
+                    if (!en_win_fill_desc(cand, &d) || (en_lazy_active && en_lazy_beacon(&d))) { stop = 1; break; }
                     for (uint32_t i = 0; i < cnt; i++) {
                         const EnWinDesc *prev = &p->descs[i];
                         if (cand == prev->g || ((uintptr_t)d.beg < (uintptr_t)prev->end &&
@@ -1296,13 +1298,22 @@ static void __cdecl fa_enm_update_wrap(void *mgr, uint32_t tick) {
 
 FA_AVX2_INLINE
 double fa_esg_gd_sparse_impl(void *g_ptr, int zero_skip, int do_pf) {
+    EnSparseCtx *ctx = tls_en_sp_ctx;
+    if (en_lazy_active && ctx && ctx->depth == 1) {
+        double sum;
+        if (en_lazy_gd(g_ptr, &sum)) {
+            en_sp_invalidate(ctx, g_ptr);
+            *(double *)((uint8_t *)g_ptr + fa_en.demand_total_off) = sum;
+            return sum;
+        }
+    }
     if (en_window_par_active) {
         double wsum = 0.0;
         if (fa_esg_gd_window_try_cur(g_ptr, zero_skip, &wsum)) {
             return wsum;
         }
     }
-    EnSparseCtx *ctx = tls_en_sp_ctx;
+    if (!en_sparse_active) return fa_esg_getdemand_impl(g_ptr, zero_skip, do_pf);
     uint8_t *g = (uint8_t *)g_ptr;
     if (*(g + fa_en.var_buf_off) != 0) {
         if (ctx && ctx->depth == 1) en_sp_invalidate(ctx, g_ptr);
@@ -1351,6 +1362,7 @@ FA_AVX2_INLINE
 void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip_eq, int do_pf) {
     EnSparseCtx *ctx = tls_en_sp_ctx;
     EnSparseSlot ent;
+    if (en_lazy_active && ctx && ctx->depth == 1 && en_lazy_ud(g_ptr, factor, stats_ptr)) return;
     int found = ctx && ctx->depth == 1 && en_sp_take(ctx, g_ptr, &ent);
     if (factor <= 1e-9) return;
     uint8_t *g = (uint8_t *)g_ptr;
@@ -1498,7 +1510,7 @@ static void fa_en_window_format_stats(char *buf, size_t cap) {
 }
 
 static void install_en_detours(void) {
-    if ((cfg_en_opt <= 0 && cfg_en_sparse <= 0 && cfg_en_window <= 0) || en_detour_active) return;
+    if ((cfg_en_opt <= 0 && cfg_en_sparse <= 0 && cfg_en_window <= 0 && cfg_en_lazy <= 0) || en_detour_active) return;
     if (!fa_has_avx2()) {
         static const char msg[] = "[FA-WIN] warn: FA_EN_OPT requires AVX2 CPU support\n";
         write_stderr_raw(msg, sizeof(msg) - 1);
@@ -1512,14 +1524,15 @@ static void install_en_detours(void) {
 
     int want_sparse = cfg_en_sparse > 0;
     int want_win = cfg_en_window > 0;
-    int want_enm = want_sparse || want_win;
+    int want_lazy = cfg_en_lazy && fa_2128 && fa_en.win_valid;
+    int want_enm = want_sparse || want_win || want_lazy;
     if ((want_win && !fa_en.win_valid) ||
         (want_enm && (!fa_en.enm_valid || !fa_en.enm_vtable_slot ||
                       *fa_en.enm_vtable_slot != fa_en.enm_update_addr))) return;
 
     en_getdemand_fn gd_fn = NULL;
     en_usedemand_fn ud_fn = NULL;
-    if (want_sparse) {
+    if (want_sparse || want_lazy) {
         int do_pf = (cfg_en_sparse != 3);
         gd_fn = do_pf ? fa_esg_gd_sp_pf : fa_esg_gd_sp_nopf;
         ud_fn = do_pf ? fa_esg_ud_sp_pf : fa_esg_ud_sp_nopf;
@@ -1549,6 +1562,7 @@ static void install_en_detours(void) {
         en_detour_active = 1;
         en_sparse_active = want_sparse;
         en_window_par_active = want_win;
+        if (want_lazy) en_lazy_active = en_lazy_install();
         return;
     }
     if (en_orig_getdemand) VirtualFree((void *)(uintptr_t)en_orig_getdemand, 0, MEM_RELEASE);
