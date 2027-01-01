@@ -1060,8 +1060,34 @@ static int test_hub_counts(void) {
     return 0;
 }
 
+static int test_craft_step(void) {
+    uint8_t m[0x300] = {0}, rec[0x300] = {0}, proto[0x1460] = {0}, es[48] = {0};
+    uint8_t chunk[0x1450] = {0}, surface[0x820] = {0};
+    double quality = 1;
+    *(void **)(m + 0x48) = proto;
+    *(void **)(m + 0x1f0) = es;
+    *(void **)(m + 0xc8) = chunk;
+    *(void **)(chunk + 0x1448) = surface;
+    *(void **)(proto + 0x1418) = &quality;
+    *(double *)(proto + 0x718) = 2;
+    *(double *)(proto + 0x720) = 60;
+    *(double *)(es + 0x20) = 4;
+    es[0x10] = 1;
+    *(double *)(m + 0x248) = 1;
+    *(double *)(rec + 0x278) = 3;
+    CraftStep step;
+    OPT_CHECK(cstep_predict(m, rec, &step) && step.progress == 2 && step.left == 2);
+    *(double *)(rec + 0x278) = 2;
+    OPT_CHECK(!cstep_predict(m, rec, &step));
+    *(double *)(rec + 0x278) = 3;
+    *(double *)(es + 0x20) = 1;
+    OPT_CHECK(!cstep_predict(m, rec, &step));
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_craft_step();
     if (!err) err = test_hub_counts();
     if (!err) err = test_craft_items();
     if (!err) err = test_orbit_slots();
