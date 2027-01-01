@@ -15,6 +15,9 @@ case "$(uname -s)" in
         # Windows has a timeout command of its own
         PATH=/usr/bin:$PATH
         start=()
+        # Tests named after Factorio write reports to %TEMP%\falloc, keep those of the game
+        mkdir -p "$B/tmp"
+        export TMP="$PWD/$B/tmp" TEMP="$PWD/$B/tmp"
         ;;
     *)
         start=(${WINE-wine})
@@ -30,6 +33,41 @@ pass=0
 fail=0
 failed=()
 
+# Tests at a time: JOBS, or the -jN of make, or one for each CPU thread
+JOBS=${JOBS:-$(sed -nE 's/.*(^| )-j([0-9]+).*/\2/p' <<<"${MAKEFLAGS:-}")}
+[[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=$(nproc)
+
+pending=() # result files of started tests and section titles, printed in this order
+
+# Prints finished results, or all of them after waiting with "all"
+results() {
+    local name rc secs log
+    while [ ${#pending[@]} -gt 0 ]; do
+        if [[ ${pending[0]} == ==* ]]; then echo "${pending[0]}"; pending=("${pending[@]:1}"); continue; fi
+        while [ ! -e "${pending[0]}" ]; do
+            [ "${1:-}" = all ] || return 0
+            wait -n
+        done
+        { read -r rc; read -r secs; read -r name; read -r log; } <"${pending[0]}"
+        rm -f -- "${pending[0]}"
+        pending=("${pending[@]:1}")
+        if [ "$rc" = 0 ]; then
+            pass=$((pass + 1))
+            printf '  PASS  %-58s %4ds\n' "$name" "$secs"
+        else
+            fail=$((fail + 1))
+            failed+=("$name")
+            printf '  FAIL  %-58s %4ds  exit %d, log %s\n' "$name" "$secs" "$rc" "$log"
+            tail -n 15 "$log" | sed 's/^/        /'
+        fi
+    done
+}
+
+section() {
+    pending+=("$1")
+    results
+}
+
 # run NAME TIMEOUT LIB [VAR=value...] -- test [argument...]
 run() {
     local name=$1 limit=$2 lib=$3
@@ -39,26 +77,26 @@ run() {
         vars+=("$1")
         shift
     done
-    local prog=$2
-    shift 2
+    shift
+    set -- "${start[@]}" "$B/$1.exe" "${@:2}"
     local log="$LOG/$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.=' '_').log"
-    local t0=$SECONDS
-    if timeout -k 10 "$limit" env "${vars[@]}" "${start[@]}" "$B/$prog.exe" "$@" >"$log" 2>&1; then
-        pass=$((pass + 1))
-        printf '  PASS  %-58s %4ds\n' "$name" $((SECONDS - t0))
-    else
-        local rc=$?
-        fail=$((fail + 1))
-        failed+=("$name")
-        printf '  FAIL  %-58s %4ds  exit %d, log %s\n' "$name" $((SECONDS - t0)) "$rc" "$log"
-        tail -n 15 "$log" | sed 's/^/        /'
-    fi
+    local result="$log.result"
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+    rm -f -- "$result"
+    pending+=("$result")
+    (
+        t0=$SECONDS
+        timeout -k 10 "$limit" env "${vars[@]}" "$@" >"$log" 2>&1
+        printf '%s\n' $? $((SECONDS - t0)) "$name" "$log" >"$result.part"
+        mv -f -- "$result.part" "$result"
+    ) &
+    results
 }
 
 T=FA_FORCE_INIT=1
 
 suite_quick() {
-    echo "== test build, target process"
+    section "== test build, target process"
     run "api"                                 300 fa_test.dll $T -- api
     run "invalid_free"                        300 fa_test.dll $T -- invalid_free
     for seed in 1 2; do
@@ -85,7 +123,7 @@ suite_quick() {
     run "optimization regressions"            300 fa_test.dll $T -- opts
     run "process_exit"                        60 fa_test.dll $T -- process_exit
 
-    echo "== release builds without test hooks"
+    section "== release builds without test hooks"
     for lib in fa_release.dll version.dll version_relaxed.dll; do
         run "$lib api"                            300 $lib $T -- api
         run "$lib invalid_free"                   300 $lib $T -- invalid_free
@@ -93,7 +131,7 @@ suite_quick() {
         run "$lib process_exit FA_STATS=2"        60 $lib $T FA_STATS=2 -- process_exit
     done
 
-    echo "== without FA_FORCE_INIT"
+    section "== without FA_FORCE_INIT"
     run "preset default" 60 fa_test.dll -- factorio_preset 1
     run "preset alias off" 60 fa_test.dll FA_OPT_ALL=0 -- factorio_preset 0
     run "preset explicit overrides" 60 fa_test.dll FA_ALL_OPT=0 FA_OPT_ALL=1 FA_CB_OPT=3 FA_CB_SKIP=3 \
@@ -119,7 +157,7 @@ suite_quick() {
 }
 
 suite_full() {
-    echo "== long randomized runs"
+    section "== long randomized runs"
     for seed in $(seq 100 119); do
         run "random_single seed $seed 1M ops"     1800 fa_test.dll $T -- random_single $seed 1000000
     done
@@ -160,7 +198,7 @@ MATRIX=(
 )
 
 suite_matrix() {
-    echo "== flag matrix"
+    section "== flag matrix"
     local i=0
     for flags in "${MATRIX[@]}"; do
         i=$((i + 1))
@@ -182,6 +220,7 @@ case "$MODE" in
     all)    suite_quick; suite_full; suite_matrix ;;
     *)      echo "unknown mode $MODE, use quick, full, matrix or all"; exit 2 ;;
 esac
+results all
 
 echo
 echo "passed $pass, failed $fail"

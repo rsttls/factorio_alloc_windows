@@ -14,6 +14,8 @@ make test            # build and run the quick suite, including opts
 ./run.sh all         # everything above
 ```
 
+As many tests as the CPU has threads run side by side. `-j8` of `make` or `JOBS=8` of `run.sh` sets another number, `JOBS=1` runs them one after the other.
+
 In MSYS2, use `make test CC=gcc` if the compiler is named `gcc`. On Linux the runner starts the programs with Wine. Set `WINE` to choose another command.
 
 `build.cmd` builds the same files with MSVC in an x64 Native Tools Command Prompt.
