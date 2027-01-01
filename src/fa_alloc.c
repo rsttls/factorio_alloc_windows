@@ -154,6 +154,8 @@ static void ensure_init(void) {
         tl_threshold = threshold < 1 ? 1 : threshold > 65536 ? 65536 : threshold;
         cfg_tl_schedule = target_proc ? env_flag("FA_TL_SCHEDULE", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_tl_schedule < 0 || cfg_tl_schedule > 2) cfg_tl_schedule = 0;
+        cfg_ac_spawn = target_proc ? env_flag("FA_AC_SPAWN", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_ac_spawn < 0 || cfg_ac_spawn > 2) cfg_ac_spawn = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -624,6 +626,12 @@ static void on_exit_stats(int is_process_exit) {
         if (cfg_tl_schedule) {
             n = snprintf(buf, sizeof(buf), "[FA TL_SCHEDULE] mode=%d on=%d passes=%llu plans=%llu promoted=%llu\n",
                          cfg_tl_schedule, tl_schedule_active, tl_passes, tl_plans, tl_promoted);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
+        if (cfg_ac_spawn) {
+            n = snprintf(buf, sizeof(buf), "[FA AC_SPAWN] mode=%d on=%d chunks=%llu tests=%llu offers=%llu checks=%llu mism=%llu\n",
+                         cfg_ac_spawn, ac_spawn_active, spn_stats.chunks, spn_stats.tests,
+                         spn_stats.offers, spn_stats.checks, spn_stats.mism);
             fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
