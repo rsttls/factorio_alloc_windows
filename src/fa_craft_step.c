@@ -11,6 +11,17 @@ typedef struct {
     double left, progress, bonus, speed, pollution;
 } CraftStep;
 
+// The game rounds each product before it adds or subtracts it
+#ifdef __clang__
+#pragma clang fp contract(off)
+#elif defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+#else
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 static int cstep_predict(const uint8_t *m, const uint8_t *rec, CraftStep *out) {
     double progress = *(const double *)(m + 0x248);
     double required = *(const double *)(rec + 0x278);
@@ -41,8 +52,7 @@ static int cstep_predict(const uint8_t *m, const uint8_t *rec, CraftStep *out) {
     double step = _mm_cvtsd_f64(_mm_unpackhi_pd(pair, pair));
     if (!(required - progress > step)) return 0;
     out->progress = progress + step;
-    volatile double extra = step * _mm_cvtsd_f64(pair);
-    out->bonus = bonus + extra;
+    out->bonus = bonus + step * _mm_cvtsd_f64(pair);
     out->pollution = 0;
     const uint8_t *chunk = *(const uint8_t *const *)(m + 0xc8);
     const uint8_t *surface = *(const uint8_t *const *)(chunk + 0x1448);
@@ -55,6 +65,14 @@ static int cstep_predict(const uint8_t *m, const uint8_t *rec, CraftStep *out) {
     }
     return 1;
 }
+
+#ifdef __clang__
+#pragma clang fp contract(on)
+#elif defined(_MSC_VER)
+#pragma float_control(pop)
+#else
+#pragma GCC pop_options
+#endif
 
 static uint8_t cstep_run(uint8_t *m) {
     const uintptr_t *vt = *(const uintptr_t **)m;

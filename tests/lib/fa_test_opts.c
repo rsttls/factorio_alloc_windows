@@ -1157,6 +1157,41 @@ static int test_craft_step(void) {
     *(double *)(rec + 0x278) = 3;
     *(double *)(es + 0x20) = 1;
     OPT_CHECK(!cstep_predict(m, rec, &step));
+
+    // Every product is rounded before the next operation, as in the game
+    uint32_t seed = 11;
+    *(int32_t *)(rec + 0x288) = 30000;
+    *(double *)(rec + 0x278) = 50;
+    for (int i = 0; i < 2000; i++) {
+        volatile double v[8];
+        int32_t effects[3];
+        for (int j = 0; j < 3; j++) {
+            seed = 1664525u * seed + 1013904223u;
+            effects[j] = (int32_t)((seed >> 8) % 30000U) - 7000;
+        }
+        memcpy(m + 0x218, effects, 12);
+        quality = 1 + (seed & 7) * 0.3;
+        v[0] = *(double *)(proto + 0x718) = 1000.0 + (seed >> 12) / 7.0;
+        v[1] = *(double *)(proto + 0x720) = 1.0 + (seed & 31) / 9.0;
+        v[2] = *(double *)(es + 0x20) = v[0] * 5 + (seed >> 3) / 11.0;
+        v[3] = *(double *)(m + 0x248) = 0.1 + i / 101.0;
+        v[4] = *(double *)(m + 0x1f8) = i / 77.0;
+        v[5] = effects[0] / 10000.0;
+        v[5] = v[5] + 1.0;
+        v[0] = v[0] * v[5];                          // energy
+        v[1] = v[1] * quality;
+        v[5] = effects[1] / 10000.0;
+        v[5] = v[5] + 1.0;
+        v[1] = v[1] * v[5];                          // speed
+        v[6] = v[1] / 60.0;                          // progress
+        v[7] = effects[2] < 0 ? 0 : effects[2] / 10000.0;
+        v[7] = v[6] * v[7];                          // productivity
+        v[0] = v[2] - v[0];
+        v[3] = v[3] + v[6];
+        v[4] = v[4] + v[7];
+        OPT_CHECK(cstep_predict(m, rec, &step));
+        OPT_CHECK(step.left == v[0] && step.speed == v[1] && step.progress == v[3] && step.bonus == v[4]);
+    }
     return 0;
 }
 
