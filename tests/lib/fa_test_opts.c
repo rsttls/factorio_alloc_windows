@@ -136,7 +136,7 @@ static void __cdecl test_manager(void *mgr, uint32_t tick) {
         if (fa_esg_gd_sp_pf(g) != expected || g->total != expected) manager_error = __LINE__;
         sub = sub->next;
     }
-    if (tick && tls_en_sp_ctx->win_cur_mgr) manager_error = __LINE__;
+    if (tick || tls_en_sp_ctx->win_cur_mgr != mgr) manager_error = __LINE__;
 }
 
 static DWORD WINAPI test_ctx_thread(void *arg) {
@@ -192,12 +192,12 @@ static int test_workers(void) {
         cfg_en_window = mode;
         uint64_t before = par_stat_dispatches;
         uint64_t checked = par_stat_checked;
-        en_win_owned = 1;
+        en_upd_running = &mgr;
         fa_enm_update_wrap(&mgr, 1);
-        OPT_CHECK(!manager_error && !en_win_pool && en_win_owned);
-        en_win_owned = 0;
+        OPT_CHECK(!manager_error && !en_win_pool && en_upd_running == &mgr);
+        en_upd_running = NULL;
         for (int i = 0; i < 20; i++) fa_enm_update_wrap(&mgr, 0);
-        OPT_CHECK(!manager_error && !en_win_owned && !par_stat_desync && !par_stat_mismatch);
+        OPT_CHECK(!manager_error && !en_upd_running && !par_stat_desync && !par_stat_mismatch);
         OPT_CHECK(par_stat_dispatches == before + (mode == 2 ? 0 : 20));
         if (mode == 2 || mode == 3) OPT_CHECK(par_stat_checked == checked + 80);
         OPT_CHECK(en_win_pool && en_win_pool->n_helpers == (mode == 2 ? 0 : en_win_mode_helpers(mode)));
