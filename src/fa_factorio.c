@@ -1483,6 +1483,17 @@ static int fa_apply_patches(const FaPatch *patches, size_t count) {
         }
     }
     ok = 1;
+#ifdef FA_TESTING
+    if (GetEnvironmentVariableA("FA_TEST_HOOK_SITES", NULL, 0)) { // for tests/hook_targets.py
+        for (size_t i = 0; i < count; i++) {
+            char line[96];
+            int len = snprintf(line, sizeof(line), "[FA HOOK SITE] 0x%llx %u %s\n",
+                               (unsigned long long)(patches[i].addr - exe_base), (unsigned)patches[i].size,
+                               patches[i].data ? "data" : "code");
+            write_stderr_raw(line, (size_t)len);
+        }
+    }
+#endif
 restore:
     while (n) {
         DWORD ignored;

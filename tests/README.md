@@ -106,6 +106,14 @@ The script clears inherited `FA_*` settings and runs unmodified Factorio first. 
 
 Each proxy run must match the unmodified game's 220 samples of stored energy, research and radar progress, plus the coordinates and tick of each scanned sector. The test compares sampled state only. It does not establish a full-save checksum or measure performance.
 
+### Jumps into patched code
+
+`hook_targets.py` checks that no branch or jump table of the game leads into the middle of the bytes which a patch replaces. It needs Windows, Python, the MSVC build (`build/version_test.dll`) and `dumpbin`. It asks a private copy of the game for all patched sites with `FA_TEST_HOOK_SITES=1` and `--version`. Function names appear if `factorio.pdb` is next to the program.
+
+```bat
+python tests\hook_targets.py C:\path\to\Factorio\bin\x64\factorio.exe
+```
+
 ## GitHub Actions
 
 `.github/workflows/tests.yml` builds the tests with MSVC and with MinGW-w64 and runs
