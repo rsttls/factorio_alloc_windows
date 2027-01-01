@@ -112,8 +112,9 @@ all_cases_listed() {
 export -f all_cases_listed
 
 suite_quick() {
-    section "== every test case is part of a suite"
+    section "== test list and builds"
     run "all cases are listed" 30 none -- bash -c all_cases_listed
+    run "no fused multiply-add" 120 none -- bash check_fma.sh $B/fa_release.dll $B/version.dll $B/version_relaxed.dll
 
     section "== test build, target process"
     run "api"                                 300 fa_test.dll $T -- api
