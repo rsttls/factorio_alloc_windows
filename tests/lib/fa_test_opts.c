@@ -1035,8 +1035,34 @@ static int test_craft_items(void) {
     return 0;
 }
 
+static int test_hub_counts(void) {
+    uint8_t hub[0x250] = {0}, point[0x1d0] = {0}, proto[0x330] = {0};
+    uintptr_t vt[128] = {0};
+    vt[HBC_GET_INVENTORY / 8] = hbc_get_inventory;
+    *(void **)hub = vt;
+    *(void **)(hub + HBC_PROTOTYPE) = proto;
+    *(void **)(hub + HBC_REQUESTER) = point;
+    *(void **)(point + HBC_OWNER) = hub;
+    point[HBC_MODE] = HBC_MODE_REQUESTER;
+    uint8_t *inventory = hub + HBC_MAIN;
+    *(void **)(point + HBC_READS) = &inventory;
+    *(void **)(point + HBC_READS + 8) = &inventory + 1;
+    FaHbcPair pairs[] = { { 1, 0, 0, 3 }, { 1, 1, 0, 5 } }, dst[2];
+    FaHbcMap totals = {pairs, pairs + 2, pairs + 2}, map = {dst, dst, dst + 2};
+    memcpy(point + HBC_COUNTS, &totals, sizeof(totals));
+    OPT_CHECK(!hbc_totals(hub));
+    proto[HBC_FIXED] = 0x20;
+    OPT_CHECK(hbc_totals(hub));
+    hbc_fill(hub, hbc_totals(hub), &map, 0);
+    OPT_CHECK(map.last == dst + 2 && !memcmp(dst, pairs, sizeof(dst)));
+    point[HBC_CURSOR] = 1;
+    OPT_CHECK(!hbc_totals(hub));
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_hub_counts();
     if (!err) err = test_craft_items();
     if (!err) err = test_orbit_slots();
     if (!err) err = test_craft_flow();

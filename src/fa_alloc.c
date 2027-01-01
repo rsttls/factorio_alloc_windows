@@ -132,6 +132,8 @@ static void ensure_init(void) {
         if (cfg_orbit_slots < 0 || cfg_orbit_slots > 2) cfg_orbit_slots = 0;
         cfg_craft_items = target_proc ? env_flag("FA_CRAFT_ITEMS", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_craft_items < 0 || cfg_craft_items > 2) cfg_craft_items = 0;
+        cfg_hub_counts = target_proc ? env_flag("FA_HUB_COUNTS", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_hub_counts < 0 || cfg_hub_counts > 2) cfg_hub_counts = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -563,6 +565,12 @@ static void on_exit_stats(int is_process_exit) {
                          cfg_craft_items, craft_items_active, citems_stats.take, citems_stats.give,
                          citems_stats.missing, citems_stats.full, citems_stats.fallback,
                          citems_stats.checks, citems_stats.mism);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
+        if (cfg_hub_counts) {
+            n = snprintf(buf, sizeof(buf), "[FA HUB_COUNTS] mode=%d on=%d hubs=%lu others=%lu slots=%lu checks=%lu mism=%lu\n",
+                         cfg_hub_counts, hub_counts_active, hbc_stats.hubs, hbc_stats.others,
+                         hbc_stats.slots, hbc_stats.checks, hbc_stats.mism);
             fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));

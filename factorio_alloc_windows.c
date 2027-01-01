@@ -129,6 +129,7 @@
 #include "src/fa_craft_flow.c"
 #include "src/fa_orbit_slots.c"
 #include "src/fa_craft_items.c"
+#include "src/fa_hub_counts.c"
 #include "src/fa_alloc.c"
 #include "src/fa_hooks.c"
 #include "src/fa_dll.c"
