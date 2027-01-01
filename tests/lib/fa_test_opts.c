@@ -531,6 +531,24 @@ static int test_cb_skip(void) {
     *(void ***)(cbm + 0x18) = items + 72;
     cb_skip.built = 0;
     cb_skip.last_tick = 0;
+    int saved_prep = cfg_cb_prep;
+    for (int prep = 1; prep <= 2; ++prep) {
+        cfg_cb_prep = prep;
+        cb_skip.built = 0;
+        fa_cbm_prepare_core(cbm, 8, 3);
+        OPT_CHECK(cb_skip.n_run == 36 && cb_skip.active_tick == 3);
+        for (unsigned j = 1; j < cb_skip.n_run; ++j) {
+            unsigned k = 0;
+            while (k < 72 && items[k] != cb_skip.run_ptr[j - 1]) ++k;
+            while (k < 72 && items[k] != cb_skip.run_ptr[j]) ++k;
+            OPT_CHECK(k < 72);
+        }
+        fa_cbm_prepare_core(cbm, 9, 3);
+        OPT_CHECK(cb_skip.stat_prep_ticks >= 2 && !cb_skip.stat_prep_mismatch &&
+                  !cb_skip.stat_prep_fallback);
+    }
+    cfg_cb_prep = saved_prep;
+    cb_skip.built = 0;
     fa_cbm_prepare_core(cbm, 10, 1);
     OPT_CHECK(cb_skip.active_tick == 1);
     OPT_CHECK(cb_skip.n_always == 16U);

@@ -89,6 +89,8 @@ static void ensure_init(void) {
         cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? fa_default_cb_mode() : 0) : 0;
         cfg_cb_skip      = target_proc ? env_flag("FA_CB_SKIP",      cfg_relaxed ? 1 : (cfg_all_opt ? 3 : 0)) : 0;
         if (cfg_cb_skip < 0 || cfg_cb_skip > 3) cfg_cb_skip = 0;
+        cfg_cb_prep = cfg_cb_skip == 3 ? env_flag("FA_CB_PREP", cfg_all_opt) : 0;
+        if (cfg_cb_prep < 0 || cfg_cb_prep > 2) cfg_cb_prep = 0;
         cfg_cb_prefetchw = env_flag("FA_CB_PREFETCHW", 1) == 1;
         cfg_cb_batch     = env_flag("FA_CB_BATCH",     64);
         cfg_cb_d1        = env_flag("FA_CB_D1",        16);

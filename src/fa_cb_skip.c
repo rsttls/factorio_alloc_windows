@@ -168,6 +168,11 @@ typedef struct {
     uint32_t        ht_cap;
 
     // Stats (prepare thread only)
+    uint64_t       *always_bits;
+    uint64_t       *woken_bits; // all zero between ticks
+    uint64_t        stat_prep_ticks;
+    uint64_t        stat_prep_fallback;
+    uint64_t        stat_prep_mismatch;
     uint64_t stat_ticks;
     uint64_t stat_rebuilds;
     uint64_t stat_total_items;
@@ -186,6 +191,7 @@ typedef struct {
     uint64_t stat_ins_flg_other;
 } CbSkipState;
 
+static int               cfg_cb_prep;
 static int               cfg_cb_skip;
 static int               cb_skip_active;
 static CbSkipState       cb_skip;
@@ -692,6 +698,10 @@ static int cb_skip_ensure_slab(size_t count, int need_skip_flags) {
     }
     sz = cb_skip_align_up(sz, 4096);
 
+    if (cfg_cb_prep) {
+        sz = cb_skip_align_up(sz, 64) + ((count + 63U) / 64U) * sizeof(uint64_t); // always_bits
+        sz = cb_skip_align_up(sz, 64) + ((count + 63U) / 64U) * sizeof(uint64_t); // woken_bits
+    }
     if (sz > cb_skip.slab_cap || (need_skip_flags && !cb_skip.skip_flags)) {
         if (cb_skip.slab && cb_skip.slab_cap) {
             VirtualFree(cb_skip.slab, 0, MEM_RELEASE);
@@ -727,10 +737,19 @@ static int cb_skip_ensure_slab(size_t count, int need_skip_flags) {
     off = cb_skip_align_up(off, 64); cb_skip.ht              = (CbSkipHashSlot *)(base + off); off += (size_t)ht_cap * sizeof(CbSkipHashSlot);
     if (need_skip_flags) {
         off = cb_skip_align_up(off, 64); cb_skip.skip_flags  = (uint8_t *)(base + off);        off += count * sizeof(uint8_t);
-        off = cb_skip_align_up(off, 64); cb_skip.skip_kind   = (uint8_t *)(base + off);
+        off = cb_skip_align_up(off, 64); cb_skip.skip_kind   = (uint8_t *)(base + off); off += count;
     } else {
         cb_skip.skip_flags = NULL;
         cb_skip.skip_kind  = NULL;
+    }
+    cb_skip.always_bits = NULL;
+    cb_skip.woken_bits  = NULL;
+    if (cfg_cb_prep) {
+        size_t bytes = ((count + 63U) / 64U) * sizeof(uint64_t);
+        off = cb_skip_align_up(off, 64); cb_skip.always_bits = (uint64_t *)(base + off);       off += bytes;
+        off = cb_skip_align_up(off, 64); cb_skip.woken_bits  = (uint64_t *)(base + off);
+        memset(cb_skip.always_bits, 0, bytes);
+        memset(cb_skip.woken_bits, 0, bytes);
     }
     cb_skip.ht_cap = ht_cap;
     return 1;
@@ -803,6 +822,7 @@ static int cb_skip_rebuild(void *cbm, void **begin, size_t count, uint64_t map_t
             if (rej >= 0 && rej < 12) cb_skip.stat_rej[rej]++;
             cb_skip.always_items[n_always] = item;
             cb_skip.always_orig_idx[n_always] = (uint32_t)i;
+            if (cb_skip.always_bits) cb_skip.always_bits[i >> 6] |= 1ULL << (i & 63U);
             n_always++;
             if (recent) {
                 settle_count++;
@@ -977,6 +997,32 @@ FA_INLINE void cb_skip_drain_combinators(void) {
     }
 }
 
+// Writes the always and woken items to out in the order of the game's list,
+// as the sort and merge below does. Clears woken_bits again. An index which
+// occurs twice leaves the result shorter than n_always + n_woken.
+static uint32_t cb_skip_merge_bits(void **begin, size_t count, uint32_t n_woken, void **out) {
+    const uint32_t *w = cb_skip.woken_orig_idx;
+    uint64_t *wb = cb_skip.woken_bits;
+    const uint64_t *ab = cb_skip.always_bits;
+    void **always = cb_skip.always_items;
+    for (uint32_t i = 0; i < n_woken; i++) wb[w[i] >> 6] |= 1ULL << (w[i] & 63U);
+    uint32_t n = 0U, ia = 0U;
+    size_t words = (count + 63U) / 64U;
+    for (size_t k = 0; k < words; k++) {
+        uint64_t a = ab[k], m = a | wb[k];
+        wb[k] = 0ULL;
+        while (m) {
+            unsigned b = (unsigned)fa_ctz64(m);
+            m &= m - 1U;
+            uint32_t is_always = (uint32_t)(a >> b) & 1U;
+            void **src = is_always ? &always[ia] : &begin[k * 64U + b];
+            ia += is_always;
+            out[n++] = *src;
+        }
+    }
+    return n;
+}
+
 static void fa_cbm_prepare_core(void *cbm_ptr, uint64_t map_tick, int mode) {
     uint8_t *cbm = (uint8_t *)cbm_ptr;
     void **begin = *(void ***)(cbm + fa_cbm.begin_off);
@@ -1131,9 +1177,24 @@ static void fa_cbm_prepare_core(void *cbm_ptr, uint64_t map_tick, int mode) {
             cb_skip.run_ptr = cb_skip.always_items;
             cb_skip.n_run   = cb_skip.n_always;
         } else {
-            cb_skip_sort_u32(cb_skip.woken_orig_idx, n_woken);
             uint32_t ia = 0U, iw = 0U, out = 0U;
             const uint32_t na = cb_skip.n_always;
+            uint32_t bits_n = 0U;
+            if (cb_skip.woken_bits) {
+                // Shadow mode keeps the list of the bitmap in woken_items,
+                // which mode 3 does not use otherwise.
+                void **dst = cfg_cb_prep == 2 ? cb_skip.woken_items : cb_skip.run_items;
+                bits_n = cb_skip_merge_bits(begin, count, n_woken, dst);
+                cb_skip.stat_prep_ticks++;
+                if (bits_n != na + n_woken) cb_skip.stat_prep_fallback++;
+                if (cfg_cb_prep == 1 && bits_n == na + n_woken) {
+                    cb_skip.run_ptr = cb_skip.run_items;
+                    cb_skip.n_run   = bits_n;
+                    cb_skip.active_tick = 3;
+                    return;
+                }
+            }
+            cb_skip_sort_u32(cb_skip.woken_orig_idx, n_woken);
             while (ia < na && iw < n_woken) {
                 if (cb_skip.always_orig_idx[ia] < cb_skip.woken_orig_idx[iw]) {
                     cb_skip.run_items[out++] = cb_skip.always_items[ia++];
@@ -1143,6 +1204,10 @@ static void fa_cbm_prepare_core(void *cbm_ptr, uint64_t map_tick, int mode) {
             }
             while (ia < na) cb_skip.run_items[out++] = cb_skip.always_items[ia++];
             while (iw < n_woken) cb_skip.run_items[out++] = begin[cb_skip.woken_orig_idx[iw++]];
+            if (cfg_cb_prep == 2 && cb_skip.woken_bits &&
+                (bits_n != out || memcmp(cb_skip.woken_items, cb_skip.run_items, out * sizeof(void *)) != 0)) {
+                cb_skip.stat_prep_mismatch++;
+            }
             cb_skip.run_ptr = cb_skip.run_items;
             cb_skip.n_run   = out;
         }
@@ -1199,6 +1264,12 @@ static void fa_cb_skip_format_stats(char *buf, size_t cap) {
         (unsigned long long)cb_skip.stat_rej[5], (unsigned long long)cb_skip.stat_rej[6],
         (unsigned long long)cb_skip.stat_rej[7],
         (unsigned long long)cb_skip.stat_ins_flg_hand);
+    if (cfg_cb_prep && off > 0 && (size_t)off < cap) {
+        int n = snprintf(buf + off, cap - (size_t)off, "[FA CB PREP] mode=%d ticks=%lu fallback=%lu mismatch=%lu\n",
+            cfg_cb_prep, (unsigned long)cb_skip.stat_prep_ticks,
+            (unsigned long)cb_skip.stat_prep_fallback, (unsigned long)cb_skip.stat_prep_mismatch);
+        if (n > 0) off += n;
+    }
     if (off > 0 && (size_t)off < cap) {
         int n = snprintf(buf + off, cap - (size_t)off,
             "[FA CB SKIP ELIG] ins=%llu dec=%llu ari=%llu asm=%llu agt=%llu belt=%llu fur=%llu ac=%llu lamp=%llu drill=%llu disp=%llu logi=%llu | comb_drain/t=%.1f comb_settle/t=%.2f\n",
