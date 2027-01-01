@@ -1252,6 +1252,27 @@ static int test_ins_stacks(void) {
     return 0;
 }
 
+// FA_RADAR_OPT=2 calls a copy of the native function, which has a branch at its start
+// and a table next to it
+static int test_radar_copy(void) {
+    static const uint8_t code[] = {
+        0x85,0xc9, 0x78,0x0b,              // test ecx, ecx; js negative
+        0x48,0x8d,0x05,0x35,0,0,0,         // lea rax, [rip + table], 64 bytes from the start
+        0x48,0x8b,0x00, 0xc3, 0x31,0xc0, 0xc3 // mov rax, [rax]; ret; negative: xor eax, eax; ret
+    };
+    uint8_t *page = fa_alloc_exec_page(0, 4096);
+    OPT_CHECK(page);
+    memcpy(page, code, sizeof(code));
+    page[64] = 42;
+    OPT_CHECK(fa_seal_code(page, 4096));
+    radar_morton_fn copy = (radar_morton_fn)(uintptr_t)radar_copy_native((uintptr_t)page, sizeof(code));
+    OPT_CHECK(copy && (uintptr_t)copy != (uintptr_t)page && copy(1, 0) == 42 && copy(-1, 0) == 0);
+    OPT_CHECK(!radar_copy_native((uintptr_t)page, 15)); // a branch leaves the function
+    VirtualFree((void *)(uintptr_t)copy, 0, MEM_RELEASE);
+    VirtualFree(page, 0, MEM_RELEASE);
+    return 0;
+}
+
 static int test_eol_pred(void) {
     FaEolPredSlot slot = {0};
     FaEolPred p;
@@ -1284,6 +1305,7 @@ FA_EXPORT int __cdecl fa_test_opts(void) {
     if (!err) err = test_eol_unwind();
     if (!err) err = test_eol_sort();
     if (!err) err = test_eol_pred();
+    if (!err) err = test_radar_copy();
     if (!err) err = test_cb_skip();
     if (!err) err = test_blend();
     if (!err) err = test_spline();

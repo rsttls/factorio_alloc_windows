@@ -62,6 +62,29 @@ static uint64_t __cdecl fa_morton_index_diag(int32_t x, int32_t y) {
     return orig;
 }
 
+// The native function branches too early for a trampoline, so copy all of it. Its
+// branches stay inside, and the address of its table is relative to the code
+static void *radar_copy_native(uintptr_t addr, size_t len) {
+    uint8_t *page = len && len <= 4096 ? fa_alloc_exec_page(addr, 4096) : NULL;
+    if (!page) return NULL;
+    memcpy(page, (const void *)addr, len);
+    for (size_t pos = 0, next; pos < len; pos = next) {
+        X86Insn ins;
+        if (!x86_decode_insn((const uint8_t *)addr + pos, len - pos, &ins) || !ins.len) goto fail;
+        next = pos + ins.len;
+        if (ins.is_branch && !ins.is_ret && (!ins.has_imm || (int64_t)next + ins.imm < 0 || (int64_t)next + ins.imm >= (int64_t)len)) goto fail;
+        if (!ins.is_rip_rel) continue;
+        int64_t disp = (int64_t)addr - (int64_t)(uintptr_t)page + ins.disp;
+        if (ins.has_imm || disp < INT32_MIN || disp > INT32_MAX) goto fail;
+        int32_t rel = (int32_t)disp;
+        memcpy(page + next - 4, &rel, 4);
+    }
+    if (fa_seal_code(page, 4096)) return page;
+fail:
+    VirtualFree(page, 0, MEM_RELEASE);
+    return NULL;
+}
+
 static void fa_radar_format_stats(char *buf, size_t cap) {
     if (!buf || cap == 0) return;
     if (!radar_opt_active) { buf[0] = '\0'; return; }
@@ -95,11 +118,10 @@ static void install_radar_detour(void) {
             radar_opt_active = 1;
         }
     } else if (cfg_radar_opt == 2) {
-        orig_morton_index = (radar_morton_fn)fa_build_trampoline(fa_radar.addr, fa_radar.func_len);
-        if (!orig_morton_index) return;
-        if (fa_patch_entry_jmp(fa_radar.addr, (void *)(uintptr_t)fa_morton_index_diag)) {
+        orig_morton_index = (radar_morton_fn)radar_copy_native(fa_radar.addr, fa_radar.func_len);
+        if (orig_morton_index && fa_patch_entry_jmp(fa_radar.addr, (void *)(uintptr_t)fa_morton_index_diag)) {
             radar_opt_active = 1;
-        } else {
+        } else if (orig_morton_index) {
             VirtualFree((void *)(uintptr_t)orig_morton_index, 0, MEM_RELEASE);
             orig_morton_index = NULL;
         }
@@ -107,5 +129,9 @@ static void install_radar_detour(void) {
         if (fa_patch_entry_jmp(fa_radar.addr, (void *)(uintptr_t)fa_morton_index_bmi2)) {
             radar_opt_active = 1;
         }
+    }
+    if (!radar_opt_active) {
+        static const char msg[] = "[FA-WIN] warn: FA_RADAR_OPT could not be installed\n";
+        write_stderr_raw(msg, sizeof(msg) - 1);
     }
 }
