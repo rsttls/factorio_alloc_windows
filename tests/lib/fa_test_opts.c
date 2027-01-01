@@ -1230,6 +1230,24 @@ static int test_ins_stacks(void) {
     OPT_CHECK(isk_search(slots + sizeof(slots), slots, &last, ins) == slots + 24);
     slots[24 * 3 + 8] = 1;
     OPT_CHECK(isk_search(slots + sizeof(slots), slots, &last, ins) == slots + 96);
+
+    // Compare mode: the native loop looks at every stack. One pass stops twice where
+    // the search does, the other leaves the loop on the way. Each inventory is searched once, not again for each stack
+    uint64_t checks = isk_stats.checks, mism = isk_stats.mism, scans = isk_stats.scans;
+    cfg_ins_stacks = 2;
+    for (int early = 0; early < 2; early++) {
+        last = NULL;
+        for (const uint8_t *end = slots + sizeof(slots); end > slots + (early ? 120 : 0); end -= 24) {
+            OPT_CHECK(isk_search(end, slots, &last, ins) == end);
+            if (isk_key(end - 24) && (!last || isk_key(last) != isk_key(end - 24))) last = end - 24;
+        }
+        OPT_CHECK(isk_stats.checks - checks == 2 && isk_stats.mism == mism);
+    }
+    last = NULL;
+    isk_search(slots + sizeof(slots), slots, &last, ins);
+    OPT_CHECK(isk_stats.checks - checks == 3 && isk_stats.mism - mism == 1 && isk_stats.scans - scans <= 8);
+    isk_expect.next = isk_expect.begin;
+    isk_stats.mism = mism;
     cfg_ins_stacks = saved;
     return 0;
 }

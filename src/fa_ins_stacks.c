@@ -59,31 +59,42 @@ static FaIskPos isk_skip(const uint8_t *stack, int64_t left, const uint8_t *last
     return (FaIskPos){ left, last };
 }
 
+// Shadow: the stacks which the native loop has to pass after a search. next is the end
+// of the next one it looks at, stop where the search ended, last the stack taken up there
+static struct { const uint8_t *begin, *inserter, *next, *stop, *last; } isk_expect;
+
+static void isk_shadow(const uint8_t *end, const uint8_t *begin, const uint8_t *last, const uint8_t *inserter) {
+    if (isk_expect.next > isk_expect.begin) { // still on the way
+        int same = begin == isk_expect.begin && inserter == isk_expect.inserter && end == isk_expect.next;
+        if (same && end > isk_expect.stop) {
+            isk_expect.next -= ISK_STEP;
+            if (isk_expect.next == begin) isk_stats.checks++;
+            return;
+        }
+        isk_expect.next = isk_expect.begin;
+        isk_stats.checks++;
+        if (same && last == isk_expect.last) return;
+        isk_stats.mism++; // took up a stack on the way, or came to the end with another one
+    }
+    FaIskPos pos = isk_skip(end - ISK_STEP, begin - end, last, inserter);
+    if (begin - pos.left < end) {
+        isk_expect.begin    = begin;
+        isk_expect.inserter = inserter;
+        isk_expect.next     = end - ISK_STEP;
+        isk_expect.stop     = begin - pos.left;
+        isk_expect.last     = pos.last;
+    }
+}
+
 // RBX points one past the next candidate, RDI to the start, RBP to
 // the last stack. Only change RBP when the skipped run actually consumed it.
 static const uint8_t *isk_search(const uint8_t *end, const uint8_t *begin,
                                  const uint8_t **last, const uint8_t *inserter) {
-    FaIskPos pos = isk_skip(end - ISK_STEP, begin - end, *last, inserter);
     if (cfg_ins_stacks == 2) {
-        const uint8_t *prev = *last, *p = end;
-        uint32_t hand = isk_key(inserter + ISK_HAND - ISK_KEY);
-        while (p > begin) {
-            const uint8_t *s = p - ISK_STEP;
-            uint32_t key = isk_key(s);
-            if (key & 0xffffU) {
-                if (prev && key == isk_key(prev)) {
-                    if (isk_data(prev) || isk_data(s)) break;
-                } else {
-                    if (!(hand & 0xffffU) || key == hand) break;
-                    prev = s;
-                }
-            }
-            p = s;
-        }
-        isk_stats.checks++;
-        if (begin - p != pos.left || prev != pos.last) isk_stats.mism++;
+        isk_shadow(end, begin, *last, inserter);
         return end;
     }
+    FaIskPos pos = isk_skip(end - ISK_STEP, begin - end, *last, inserter);
     *last = pos.last;
     return begin - pos.left;
 }

@@ -90,7 +90,7 @@ All switches below accept `0` to disable the feature. Setting `FA_ALL_OPT=0` cle
 | `FA_EN_LAZY_MIN` | `64` | Minimum group size in sources, clamped to 4–4096. |
 | `FA_EOL_PRED` | `1` | Predict lab and thruster prefetch addresses from the previous traversal. Requires `FA_EOL_OPT=2`. Mode `2` counts prediction hits. |
 | `FA_EOL_PRED_MASK` | `0` | Both loops by default. Select labs with `0x8` or thrusters with `0x1000`. Labs must also be selected by `FA_EOL_MASK`. |
-| `FA_INS_STACKS` | `1` | Skip empty and repeated stacks in inserter searches. Mode `2` checks the scalar result. |
+| `FA_INS_STACKS` | `1` | Skip empty and repeated stacks in inserter searches. Mode `2` runs the native loop and checks that it passes the same stacks. |
 | `FA_CRAFT_FLOW` | `1` | Cache validated indices for production statistics. Mode `2` checks native lookups. |
 | `FA_CRAFT_ITEMS` | `1` | Shorten ingredient and output inventory checks. Mode `2` checks native results. |
 | `FA_CRAFT_STEP` | `1` | Specialize fully powered electric ticks within a recipe. The game still handles starts and completions. Mode `2` checks predicted values. |
