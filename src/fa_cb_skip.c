@@ -17,8 +17,6 @@
 
 #define CB_SKIP_MIN_COUNT   64U
 #define FA_CB_SKIP_MAX_DIAG 64U
-#define FA_CB_SKIP_SLOT_SZ      80U
-#define FA_CB_SKIP_STUB_SZ      16384U
 
 enum {
     CB_KIND_INS = 0,
@@ -43,12 +41,6 @@ typedef struct {
     uint8_t   valid;
     uint8_t   pad;
 } FaCbSkipClassInfo;
-
-typedef struct {
-    uint32_t rva;
-    uint32_t len;
-    uint8_t  required;
-} FaCbSkipInvalSpec;
 
 typedef void (WINAPI *cb_prepare_fn)(void *, uint64_t, uint32_t);
 
@@ -244,148 +236,245 @@ static void cb_skip_init_classes_2128(void) {
     fa_cb_skip.es_valid       = 1;
 }
 
-// Verified Win64 2.1.28 invalidation sites (required entries first; ICF aliases deduplicated at install)
-static const FaCbSkipInvalSpec fa_cb_skip_inval_specs[] = {
-    // Required topology / active-list mutation hooks (5)
-    { 0x026b290U, 0x049U, 1U }, // ControlBehaviorManager::registerActive
-    { 0x0267d90U, 0x135U, 1U }, // CircuitConnector::onNetworkConnectionChange
-    { 0x0269660U, 0x195U, 1U }, // CircuitNetwork::registerNode
-    { 0x1183200U, 0x19aU, 1U }, // CircuitWireConnector::leaveNetwork
-    { 0x026a9a0U, 0x0aaU, 1U }, // CircuitNetworkManager::removeEmptyNetworks
-
-    // Core manager / wire / lifecycle hooks
-    { 0x026ad60U, 0x30fU, 0U }, // ControlBehaviorManager::load
-    { 0x0276b30U, 0x050U, 0U }, // UpdatableControlBehavior::setActive
-    { 0x0276a90U, 0x09aU, 0U }, // UpdatableControlBehavior::makeInactive
-    { 0x11836d0U, 0x1a7U, 0U }, // CircuitWireConnector::onRealWireAdded
-    { 0x1183880U, 0x15fU, 0U }, // CircuitWireConnector::onRealWireRemoved
-    { 0x11833a0U, 0x32aU, 0U }, // CircuitWireConnector::propagateNetworkChange
-    { 0x1183110U, 0x0eaU, 0U }, // CircuitWireConnector::deallocateNetwork
-    { 0x02862b0U, 0x0cbU, 0U }, // ControlBehaviorWithCircuitConnector::setOutputNetworks
-
-    // onDestroy (deduplicated ICF representatives)
-    { 0x027ca70U, 0x02bU, 0U }, // AssemblingMachineCB::onDestroy
-    { 0x027f9b0U, 0x02bU, 0U }, // AsteroidCollector/Furnace/Inserter/LoaderCB::onDestroy
-    { 0x0282890U, 0x045U, 0U }, // Combinator/Container/SpeakerCB::onDestroy
-    { 0x028be00U, 0x078U, 0U }, // GenericOnOffCB::onDestroy
-    { 0x0294cb0U, 0x07cU, 0U }, // LogisticContainerCB::onDestroy
-    { 0x0296540U, 0x062U, 0U }, // MiningDrillCB::onDestroy
-
-    // InserterControlBehavior
-    { 0x028df90U, 0x39aU, 0U }, // load
-    { 0x028e350U, 0x091U, 0U }, // setup
-    { 0x028e710U, 0x030U, 0U }, // setCircuitCondition
-    { 0x028e7c0U, 0x0d8U, 0U }, // copySettings
-    { 0x028e8a0U, 0x05eU, 0U }, // setCircuitModeOfOperation
-    { 0x028e900U, 0x0b2U, 0U }, // setCircuitSetFilters
-    { 0x028e9c0U, 0x07bU, 0U }, // setCircuitSetStackSize
-    { 0x028ea40U, 0x0dfU, 0U }, // setConnectToLogisticNetwork
-    { 0x028eb20U, 0x033U, 0U }, // setCircuitSignal
-    { 0x028ecc0U, 0x022U, 0U }, // setBehaviorMode
-    { 0x028ed90U, 0x079U, 0U }, // applyBlueprintParameters
-
-    // GenericOnOffControlBehavior
-    { 0x028b5b0U, 0x208U, 0U }, // load
-    { 0x028b7c0U, 0x0a6U, 0U }, // setup
-    { 0x028be80U, 0x196U, 0U }, // setCircuitCondition
-    { 0x028c020U, 0x021U, 0U }, // setCircuitModeOfOperation
-    { 0x028c3f0U, 0x343U, 0U }, // copySettings
-    { 0x028c740U, 0x068U, 0U }, // setConnectToLogisticNetwork
-    { 0x028c800U, 0x1f1U, 0U }, // applyBlueprintParameters
-
-    // Lua writers
-    { 0x0f904e0U, 0x054U, 0U }, // LuaGenericOnOffCB::luaWriteCircuitEnableDisable
-    { 0x0f83420U, 0x04dU, 0U }, // LuaInserterCB::luaWriteCircuitReadHandContents
-    { 0x0f914e0U, 0x042U, 0U }, // LuaInserterCB::luaWriteCircuitSetFilters
-    { 0x0f915b0U, 0x09eU, 0U }, // LuaInserterCB::luaWriteCircuitReadHandMode
-    { 0x0f916d0U, 0x042U, 0U }, // LuaInserterCB::luaWriteCircuitSetStackSize
-    { 0x0f91750U, 0x0bdU, 0U }, // LuaInserterCB::luaWriteCircuitStackControlInputSignalID
-
-    // Combinator / Decider / Arithmetic
-    { 0x0282800U, 0x088U, 0U }, // CombinatorCB::setup
-    { 0x02831b0U, 0x076U, 0U }, // CombinatorCB::copySettings
-    { 0x0286a10U, 0x22fU, 0U }, // DeciderCB::load
-    { 0x0287a80U, 0x054U, 0U }, // DeciderCB::copySettings
-    { 0x0287d60U, 0x17cU, 0U }, // DeciderCB::applyBlueprintParameters
-    { 0x0278fd0U, 0x1e2U, 0U }, // ArithmeticCB::load
-    { 0x027a3a0U, 0x054U, 0U }, // ArithmeticCB::copySettings
-    { 0x027a440U, 0x0d7U, 0U }, // ArithmeticCB::applyBlueprintParameters
-
-    // AssemblingMachine
-    { 0x027bd80U, 0x763U, 0U }, // load
-    { 0x027c520U, 0x0a4U, 0U }, // setup
-    { 0x027caa0U, 0x0d0U, 0U }, // setCircuitModeOfOperation
-    { 0x027cc60U, 0x076U, 0U }, // setReadIngredients
-    { 0x027cd60U, 0x059U, 0U }, // setCircuitSignal
-    { 0x027cfc0U, 0x36aU, 0U }, // copySettings
-    { 0x027e940U, 0x0c0U, 0U }, // applyBlueprintParameters
-    { 0x027a950U, 0x0bcU, 0U }, // Asm/Fur/BeltCB::setConnectToLogisticNetwork
-
-    // AgriculturalTower
-    { 0x0277e50U, 0x2b0U, 0U }, // load
-    { 0x02781d0U, 0x217U, 0U }, // copySettings
-    { 0x0278470U, 0x21bU, 0U }, // applyBlueprintParameters
-    { 0x0278830U, 0x062U, 0U }, // Agt/FurCB::setup
-    { 0x02788a0U, 0x0bbU, 0U }, // setConnectToLogisticNetwork
-    { 0x0278990U, 0x076U, 0U }, // setCircuitModeOfOperation
-    { 0x0278a10U, 0x182U, 0U }, // setCircuitCondition
-
-    // TransportBelt
-    { 0x02abc80U, 0x103U, 0U }, // load
-    { 0x02abd90U, 0x150U, 0U }, // setup
-    { 0x02acba0U, 0x0bfU, 0U }, // copySettings
-    { 0x02acd30U, 0x076U, 0U }, // setCircuitModeOfOperation
-    { 0x02acee0U, 0x04fU, 0U }, // setBehaviorMode
-
-    // Furnace
-    { 0x0289b40U, 0x689U, 0U }, // load
-    { 0x028a4b0U, 0x0c0U, 0U }, // setCircuitModeOfOperation
-    { 0x028a5d0U, 0x076U, 0U }, // setReadIngredients
-    { 0x028a650U, 0x059U, 0U }, // setCircuitSignal
-    { 0x028a880U, 0x306U, 0U }, // copySettings
-    { 0x028ac80U, 0x0c0U, 0U }, // applyBlueprintParameters
-
-    // AsteroidCollector
-    { 0x027f300U, 0x0e2U, 0U }, // load
-    { 0x027f530U, 0x14cU, 0U }, // setup
-    { 0x027f6b0U, 0x01bU, 0U }, // setConnectToLogisticNetwork
-    { 0x027fa20U, 0x0bbU, 0U }, // copySettings
-    { 0x027fae0U, 0x08aU, 0U }, // setCircuitModeOfOperation
-    { 0x027fb70U, 0x05eU, 0U }, // setReadContents
-
-    // Lamp
-    { 0x0292190U, 0x438U, 0U }, // load
-    { 0x0292680U, 0x093U, 0U }, // setup
-    { 0x0292a20U, 0x1a5U, 0U }, // copySettings
-    { 0x0292bd0U, 0x047U, 0U }, // setCircuitModeOfOperation
-    { 0x0292f10U, 0x01bU, 0U }, // setConnectToLogisticNetwork
-    { 0x0292f30U, 0x0d1U, 0U }, // setCircuitSignal
-    { 0x02930c0U, 0x174U, 0U }, // applyBlueprintParameters
-    { 0x0293240U, 0x02fU, 0U }, // setBehaviorMode
-
-    // MiningDrill
-    { 0x0296180U, 0x149U, 0U }, // load
-    { 0x02962d0U, 0x0b2U, 0U }, // setup
-    { 0x02965f0U, 0x09bU, 0U }, // copySettings
-    { 0x0296690U, 0x064U, 0U }, // setCircuitModeOfOperation
-    { 0x0296700U, 0x01bU, 0U }, // setConnectToLogisticNetwork
-    { 0x02972d0U, 0x047U, 0U }, // setBehaviorMode
-
-    // DisplayPanel
-    { 0x0288280U, 0x0f4U, 0U }, // load
-    { 0x0288380U, 0x0f6U, 0U }, // setup
-    { 0x0288520U, 0x061U, 0U }, // copySettings
-    { 0x0288760U, 0x031U, 0U }, // applyBlueprintParameters
-
-    // LogisticContainer
-    { 0x0294820U, 0x31dU, 0U }, // load
-    { 0x0294b40U, 0x161U, 0U }, // setup
-    { 0x0294fc0U, 0x03fU, 0U }, // setCircuitModeOfOperation
-    { 0x0295000U, 0x00eU, 0U }, // setCircuitCondition
-    { 0x0295150U, 0x127U, 0U }, // applyBlueprintParameters
-    { 0x0295340U, 0x0ecU, 0U }, // setCircuitEnabled
-    { 0x02954f0U, 0x05fU, 0U }, // setSetRequests
-    { 0x0295810U, 0x1aeU, 0U }, // copySettings
+// Lifecycle, native edits, Lua writers and input actions for the twelve
+// skipped classes. ICF aliases share one site. The three-byte no-op base
+// setter has no state to invalidate.
+static const FaMarkSite cb_edit_sites[] = {
+    {0x0123b60, 0x01251a0,  6, 0}, // InputActionHandler::setCircuitCondition
+    {0x0123c00, 0x0125240,  6, 0}, // InputActionHandler::setSignal
+    {0x0123ca0, 0x01252e0,  5, 0}, // InputActionHandler::setControlBehaviorInputNetworks
+    {0x0123d40, 0x0125380,  5, 0}, // InputActionHandler::setControlBehaviorOutputNetworks
+    {0x0123de0, 0x0125420,  6, 0}, // InputActionHandler::changeArithmeticCombinatorParameters
+    {0x0123ea0, 0x01254e0,  7, 0}, // InputActionHandler::dragDeciderCombinatorCondition
+    {0x0123fe0, 0x0125620,  6, 0}, // InputActionHandler::addDeciderCombinatorCondition
+    {0x01240a0, 0x01256e0,  6, 0}, // InputActionHandler::modifyDeciderCombinatorCondition
+    {0x01241a0, 0x01257e0,  5, 0}, // InputActionHandler::removeDeciderCombinatorCondition
+    {0x0124290, 0x01258d0,  7, 0}, // InputActionHandler::dragDeciderCombinatorOutput
+    {0x01243d0, 0x0125a10,  6, 0}, // InputActionHandler::addDeciderCombinatorOutput
+    {0x0124480, 0x0125ac0,  6, 0}, // InputActionHandler::modifyDeciderCombinatorOutput
+    {0x0124560, 0x0125ba0,  5, 0}, // InputActionHandler::removeDeciderCombinatorOutput
+    {0x0124650, 0x0125c90,  7, 0}, // InputActionHandler::dragDeciderCombinatorElseOutput
+    {0x0124790, 0x0125dd0,  6, 0}, // InputActionHandler::addDeciderCombinatorElseOutput
+    {0x0124840, 0x0125e80,  6, 0}, // InputActionHandler::modifyDeciderCombinatorElseOutput
+    {0x0124920, 0x0125f60,  5, 0}, // InputActionHandler::removeDeciderCombinatorElseOutput
+    {0x01298c0, 0x012af00,  5, 0}, // InputActionHandler::switchConnectToLogisticNetwork
+    {0x0129960, 0x012afa0,  5, 0}, // InputActionHandler::setCircuitModeOfOperation
+    {0x0129a00, 0x012b040,  5, 0}, // InputActionHandler::setBehaviorMode
+    {0x012e8c0, 0x012ff00,  5, 0}, // InputActionHandler::editDisplayPanel
+    {0x012e960, 0x012ffa0,  5, 0}, // InputActionHandler::editDisplayPanelAlwaysShow
+    {0x012ea10, 0x0130050,  5, 0}, // InputActionHandler::editDisplayPanelShowInChart
+    {0x012eac0, 0x0130100,  5, 0}, // InputActionHandler::editDisplayPanelIcon
+    {0x012eb90, 0x01301d0,  5, 0}, // InputActionHandler::editDisplayPanelParameters
+    {0x012ed80, 0x01303c0,  5, 0}, // InputActionHandler::editDisplayPanelSingleEntry
+    {0x0267d90, 0x02627b0,  9, 0}, // CircuitConnector::onNetworkConnectionChange
+    {0x0269660, 0x0264080,  5, 0}, // CircuitNetwork::registerNode
+    {0x026a9a0, 0x02653c0,  5, 0}, // CircuitNetworkManager::removeEmptyNetworks
+    {0x026ad60, 0x0265780,  5, 0}, // ControlBehaviorManager::load
+    {0x026b290, 0x0265cb0,  5, 0}, // ControlBehaviorManager::registerActive
+    {0x0276a90, 0x02714b0,  6, 0}, // UpdatableControlBehavior::makeInactive
+    {0x0276b30, 0x0271550,  6, 0}, // UpdatableControlBehavior::setActive
+    {0x0277e50, 0x02728d0,  5, 0}, // AgriculturalTowerControlBehavior::load
+    {0x02781d0, 0x0272c50,  5, 0}, // AgriculturalTowerControlBehavior::copySettings
+    {0x0278470, 0x0272ef0,  5, 0}, // AgriculturalTowerControlBehavior::applyBlueprintParameters
+    {0x0278790, 0x0273210,  6, 0}, // AgriculturalTowerControlBehavior::onNetworkChange
+    {0x0278830, 0x02732b0,  6, 0}, // TurretControlBehavior::setup
+    {0x02788a0, 0x0273320,  6, 0}, // AgriculturalTowerControlBehavior::setConnectToLogisticNetwork
+    {0x0278990, 0x0273410,  6, 0}, // AgriculturalTowerControlBehavior::setCircuitModeOfOperation
+    {0x0278a10, 0x0273490,  7, 0}, // AgriculturalTowerControlBehavior::setCircuitCondition
+    {0x0278fd0, 0x0273a50,  5, 0}, // ArithmeticCombinatorControlBehavior::load
+    {0x027a1d0, 0x0274c50,  6, 0}, // ArithmeticCombinatorControlBehavior::setParameters
+    {0x027a3a0, 0x0274e20,  5, 0}, // ArithmeticCombinatorControlBehavior::copySettings
+    {0x027a440, 0x0274ec0,  5, 0}, // ArithmeticCombinatorControlBehavior::applyBlueprintParameters
+    {0x027a950, 0x02753d0,  6, 0}, // TurretControlBehavior::setConnectToLogisticNetwork
+    {0x027bd80, 0x0276800,  5, 0}, // AssemblingMachineControlBehavior::load
+    {0x027c520, 0x0276fa0,  6, 0}, // AssemblingMachineControlBehavior::setup
+    {0x027ca70, 0x02774f0,  6, 0}, // AssemblingMachineControlBehavior::onDestroy
+    {0x027caa0, 0x0277520,  9, 4}, // AssemblingMachineControlBehavior::setCircuitModeOfOperation
+    {0x027cb70, 0x02775f0,  8, 0}, // AssemblingMachineControlBehavior::setSetRecipe
+    {0x027cc00, 0x0277680,  6, 0}, // AssemblingMachineControlBehavior::setReadFuel
+    {0x027cc60, 0x02776e0,  6, 0}, // AssemblingMachineControlBehavior::setReadIngredients
+    {0x027cd60, 0x02777e0,  5, 4}, // AssemblingMachineControlBehavior::setCircuitSignal
+    {0x027cdc0, 0x0277840,  6, 0}, // AssemblingMachineControlBehavior::onNetworkChange
+    {0x027cfc0, 0x0277a40,  5, 0}, // AssemblingMachineControlBehavior::copySettings
+    {0x027e940, 0x02793c0,  5, 0}, // AssemblingMachineControlBehavior::applyBlueprintParameters
+    {0x027f300, 0x0279d80,  5, 0}, // AsteroidCollectorControlBehavior::load
+    {0x027f530, 0x0279fb0,  5, 0}, // AsteroidCollectorControlBehavior::setup
+    {0x027f6b0, 0x027a130,  6, 0}, // PumpControlBehavior::setConnectToLogisticNetwork
+    {0x027f6d0, 0x027a150,  5, 0}, // AsteroidCollectorControlBehavior::onNetworkChange
+    {0x027f9b0, 0x027a430,  6, 0}, // LoaderControlBehavior::onDestroy
+    {0x027fa20, 0x027a4a0,  5, 0}, // AsteroidCollectorControlBehavior::copySettings
+    {0x027fae0, 0x027a560,  6, 0}, // AsteroidCollectorControlBehavior::setCircuitModeOfOperation
+    {0x027fb70, 0x027a5f0,  6, 0}, // AsteroidCollectorControlBehavior::setReadContents
+    {0x027fbd0, 0x027a650,  6, 0}, // AsteroidCollectorControlBehavior::setIncludeHands
+    {0x027fcc0, 0x027a740,  6, 0}, // AsteroidCollectorControlBehavior::updateActiveState
+    {0x0282740, 0x027d1c0,  5, 1}, // CombinatorControlBehavior::onDeconstructionOrdered
+    {0x0282750, 0x027d1d0,  6, 0}, // CombinatorControlBehavior::updateActiveState
+    {0x0282800, 0x027d280,  5, 0}, // CombinatorControlBehavior::setup
+    {0x0282890, 0x027d310,  8, 0}, // ProgrammableSpeakerControlBehavior::onDestroy
+    {0x02831b0, 0x027dc30,  5, 0}, // CombinatorControlBehavior::copySettings
+    {0x0285ea0, 0x0280920,  5, 0}, // ControlBehaviorWithCircuitConnector::load
+    {0x02860c0, 0x0280b40,  8, 0}, // ControlBehaviorWithCircuitConnector::setup
+    {0x0286180, 0x0280c00,  5, 0}, // ControlBehaviorWithCircuitConnector::copySettings
+    {0x0286250, 0x0280cd0,  5, 0}, // ControlBehaviorWithCircuitConnector::setInputNetworks
+    {0x02862b0, 0x0280d30,  5, 0}, // ControlBehaviorWithCircuitConnector::setOutputNetworks
+    {0x0286a10, 0x0281490,  5, 0}, // DeciderCombinatorControlBehavior::load
+    {0x0287810, 0x0282290,  5, 0}, // DeciderCombinatorControlBehavior::onParametersChanged
+    {0x02878a0, 0x0282320,  5, 0}, // DeciderCombinatorControlBehavior::setParameters
+    {0x0287a80, 0x0282500,  5, 0}, // DeciderCombinatorControlBehavior::copySettings
+    {0x0287d60, 0x02827e0,  7, 0}, // DeciderCombinatorControlBehavior::applyBlueprintParameters
+    {0x0288280, 0x0282d00,  5, 0}, // DisplayPanelControlBehavior::load
+    {0x0288380, 0x0282e00,  5, 0}, // DisplayPanelControlBehavior::setup
+    {0x0288520, 0x0282fa0,  5, 0}, // DisplayPanelControlBehavior::copySettings
+    {0x0288590, 0x0283010,  5, 0}, // DisplayPanelControlBehavior::onNetworkChange
+    {0x0288760, 0x02831e0,  6, 0}, // DisplayPanelControlBehavior::applyBlueprintParameters
+    {0x0288bf0, 0x0283670,  5, 0}, // DisplayPanelControlBehavior::setParameters
+    {0x0289b40, 0x02845c0,  5, 0}, // FurnaceControlBehavior::load
+    {0x028a4b0, 0x0284f30,  9, 4}, // FurnaceControlBehavior::setCircuitModeOfOperation
+    {0x028a570, 0x0284ff0,  6, 0}, // FurnaceControlBehavior::setReadFuel
+    {0x028a5d0, 0x0285050,  6, 0}, // FurnaceControlBehavior::setReadIngredients
+    {0x028a650, 0x02850d0,  5, 4}, // FurnaceControlBehavior::setCircuitSignal
+    {0x028a6b0, 0x0285130,  6, 0}, // FurnaceControlBehavior::onNetworkChange
+    {0x028a880, 0x0285300,  5, 0}, // FurnaceControlBehavior::copySettings
+    {0x028ac80, 0x0285700,  5, 0}, // FurnaceControlBehavior::applyBlueprintParameters
+    {0x028b5b0, 0x0286030,  5, 0}, // GenericOnOffControlBehavior::load
+    {0x028b7c0, 0x0286240,  5, 0}, // GenericOnOffControlBehavior::setup
+    {0x028bd20, 0x02867a0,  7, 0}, // GenericOnOffControlBehavior::setOnOffState
+    {0x028be00, 0x0286880,  6, 0}, // GenericOnOffControlBehavior::onDestroy
+    {0x028be80, 0x0286900,  6, 0}, // GenericOnOffControlBehavior::setCircuitCondition
+    {0x028c020, 0x0286aa0, 11, 3}, // GenericOnOffControlBehavior::setCircuitModeOfOperation
+    {0x028c050, 0x0286ad0,  8, 0}, // GenericOnOffControlBehavior::updateLogisticMember
+    {0x028c120, 0x0286ba0, 11, 0}, // GenericOnOffControlBehavior::reInitLogisticMember
+    {0x028c1b0, 0x0286c30,  7, 0}, // GenericOnOffControlBehavior::onDeconstructionOrdered
+    {0x028c1f0, 0x0286c70,  6, 0}, // GenericOnOffControlBehavior::onDeconstructionCancelled
+    {0x028c230, 0x0286cb0,  5, 1}, // GenericOnOffControlBehavior::onForceChanged
+    {0x028c3f0, 0x0286e70,  5, 0}, // GenericOnOffControlBehavior::copySettings
+    {0x028c740, 0x02871c0,  5, 0}, // GenericOnOffControlBehavior::setConnectToLogisticNetwork
+    {0x028c800, 0x0287280,  7, 0}, // GenericOnOffControlBehavior::applyBlueprintParameters
+    {0x028df90, 0x0288a10,  5, 0}, // InserterControlBehavior::load
+    {0x028e350, 0x0288dd0,  5, 0}, // InserterControlBehavior::setup
+    {0x028e710, 0x0289190,  6, 0}, // InserterControlBehavior::setCircuitCondition
+    {0x028e7c0, 0x0289240,  5, 0}, // InserterControlBehavior::copySettings
+    {0x028e8a0, 0x0289320,  6, 0}, // InserterControlBehavior::setCircuitModeOfOperation
+    {0x028e900, 0x0289380,  6, 0}, // InserterControlBehavior::setCircuitSetFilters
+    {0x028e9c0, 0x0289440,  6, 0}, // InserterControlBehavior::setCircuitSetStackSize
+    {0x028ea40, 0x02894c0,  9, 0}, // InserterControlBehavior::setConnectToLogisticNetwork
+    {0x028eb20, 0x02895a0,  5, 4}, // InserterControlBehavior::setCircuitSignal
+    {0x028eb60, 0x02895e0,  5, 0}, // InserterControlBehavior::onNetworkChange
+    {0x028ecc0, 0x0289740,  6, 0}, // InserterControlBehavior::setBehaviorMode
+    {0x028ed90, 0x0289810,  5, 0}, // InserterControlBehavior::applyBlueprintParameters
+    {0x0292190, 0x028cc10,  5, 0}, // LampControlBehavior::load
+    {0x0292680, 0x028d100,  6, 0}, // LampControlBehavior::setup
+    {0x0292720, 0x028d1a0,  5, 0}, // LampControlBehavior::onNetworkChange
+    {0x0292770, 0x028d1f0,  6, 0}, // LampControlBehavior::checkActivateDeactivate
+    {0x0292a20, 0x028d4a0,  5, 0}, // LampControlBehavior::copySettings
+    {0x0292bd0, 0x028d650,  6, 0}, // PumpControlBehavior::setCircuitModeOfOperation
+    {0x0292f10, 0x028d990,  6, 0}, // LampControlBehavior::setConnectToLogisticNetwork
+    {0x0292f30, 0x028d9b0,  5, 4}, // LampControlBehavior::setCircuitSignal
+    {0x02930c0, 0x028db40,  5, 0}, // LampControlBehavior::applyBlueprintParameters
+    {0x0293240, 0x028dcc0,  6, 0}, // LampControlBehavior::setBehaviorMode
+    {0x0294820, 0x028f2a0,  5, 0}, // LogisticContainerControlBehavior::load
+    {0x0294b40, 0x028f5c0,  5, 0}, // LogisticContainerControlBehavior::setup
+    {0x0294cb0, 0x028f730,  6, 0}, // LogisticContainerControlBehavior::onDestroy
+    {0x0294fc0, 0x028fa40,  6, 0}, // LogisticContainerControlBehavior::setCircuitModeOfOperation
+    {0x0295000, 0x028fa80,  5, 4}, // LogisticContainerControlBehavior::setCircuitCondition
+    {0x0295150, 0x028fbd0,  5, 0}, // LogisticContainerControlBehavior::applyBlueprintParameters
+    {0x0295340, 0x028fdc0,  5, 0}, // LogisticContainerControlBehavior::setCircuitEnabled
+    {0x0295430, 0x028feb0,  5, 0}, // LogisticContainerControlBehavior::setCircuitEnableCondition
+    {0x02954f0, 0x028ff70,  6, 0}, // LogisticContainerControlBehavior::setSetRequests
+    {0x0295550, 0x028ffd0,  6, 0}, // LogisticContainerControlBehavior::updateActiveState
+    {0x02956c0, 0x0290140,  6, 0}, // LogisticContainerControlBehavior::onNetworkChange
+    {0x0295810, 0x0290290,  5, 0}, // LogisticContainerControlBehavior::copySettings
+    {0x0296180, 0x0290c00,  5, 0}, // MiningDrillControlBehavior::load
+    {0x02962d0, 0x0290d50,  6, 0}, // MiningDrillControlBehavior::setup
+    {0x0296540, 0x0290fc0,  5, 0}, // MiningDrillControlBehavior::onDestroy
+    {0x02965f0, 0x0291070,  5, 0}, // MiningDrillControlBehavior::copySettings
+    {0x0296690, 0x0291110,  6, 0}, // MiningDrillControlBehavior::setCircuitModeOfOperation
+    {0x0296700, 0x0291180,  6, 0}, // MiningDrillControlBehavior::setConnectToLogisticNetwork
+    {0x0296720, 0x02911a0,  6, 0}, // MiningDrillControlBehavior::onNetworkChange
+    {0x0296740, 0x02911c0,  6, 0}, // MiningDrillControlBehavior::updateActiveState
+    {0x02968d0, 0x0291350,  6, 0}, // MiningDrillControlBehavior::updateReadResourcesActiveState
+    {0x02972d0, 0x0291d50,  6, 0}, // MiningDrillControlBehavior::setBehaviorMode
+    {0x02abc80, 0x02a6700,  5, 0}, // TransportBeltControlBehavior::load
+    {0x02abd90, 0x02a6810,  5, 0}, // TransportBeltControlBehavior::setup
+    {0x02acba0, 0x02a7620,  5, 0}, // TransportBeltControlBehavior::copySettings
+    {0x02acd30, 0x02a77b0,  6, 0}, // TransportBeltControlBehavior::setCircuitModeOfOperation
+    {0x02acdb0, 0x02a7830,  5, 0}, // TransportBeltControlBehavior::onNetworkChange
+    {0x02acee0, 0x02a7960,  6, 0}, // TransportBeltControlBehavior::setBehaviorMode
+    {0x03eab30, 0x03e6040,  7, 0}, // Combinator::setElectricEnergySource
+    {0x03eadf0, 0x03e6300, 11, 0}, // Combinator::setFrozen
+    {0x040d160, 0x0408670,  5, 0}, // DisplayPanel::setText
+    {0x040d900, 0x0408e10,  5, 0}, // DisplayPanel::applyBlueprintParameters
+    {0x0e4c8d0, 0x0e46810,  5, 0}, // LuaEntity::luaWriteDisplayPanelText
+    {0x0e4cb20, 0x0e46a60,  5, 0}, // LuaEntity::luaWriteDisplayPanelIcon
+    {0x0f83220, 0x0f7d090,  5, 0}, // LuaAgriculturalTowerControlBehavior::luaWriteReadContents
+    {0x0f832f0, 0x0f7d160,  5, 0}, // LuaFurnaceControlBehavior::luaWriteIncludeInCrafting
+    {0x0f83390, 0x0f7d200,  8, 4}, // LuaAgriculturalTowerControlBehavior::luaWriteHarvestingCondition
+    {0x0f83420, 0x0f7d290,  5, 0}, // LuaTrainStopControlBehavior::luaWriteReadFromTrain
+    {0x0f834c0, 0x0f7d330,  8, 4}, // LuaAgriculturalTowerControlBehavior::luaWritePlantingCondition
+    {0x0f83890, 0x0f7d700,  5, 0}, // LuaArithmeticCombinatorControlBehavior::luaWriteParameters
+    {0x0f84810, 0x0f7e680,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteCircuitSetRecipe
+    {0x0f84910, 0x0f7e780,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteCircuitReadContents
+    {0x0f849e0, 0x0f7e850,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteIncludeInCrafting
+    {0x0f84ab0, 0x0f7e920,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteReadFuel
+    {0x0f84bb0, 0x0f7ea20,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteCircuitReadIngredients
+    {0x0f84c80, 0x0f7eaf0,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteCircuitReadRecipeFinished
+    {0x0f84d00, 0x0f7eb70,  5, 0}, // LuaFurnaceControlBehavior::luaWriteCircuitWorkingSignal
+    {0x0f84e40, 0x0f7ecb0,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteCircuitReadWorking
+    {0x0f84ec0, 0x0f7ed30,  5, 0}, // LuaAssemblingMachineControlBehavior::luaWriteCircuitWorkingSignal
+    {0x0f85580, 0x0f7f3f0,  5, 0}, // LuaAsteroidCollectorControlBehavior::luaWriteSetFilter
+    {0x0f85600, 0x0f7f470,  5, 0}, // LuaAsteroidCollectorControlBehavior::luaWriteReadContent
+    {0x0f85650, 0x0f7f4c0,  5, 0}, // LuaAsteroidCollectorControlBehavior::luaWriteIncludeHands
+    {0x0f87b40, 0x0f819b0,  5, 0}, // LuaLogisticContainerControlBehavior::luaWriteReadContents
+    {0x0f87c10, 0x0f81a80,  5, 0}, // LuaLogisticContainerControlBehavior::luaWriteReadEmptySlots
+    {0x0f87c90, 0x0f81b00,  5, 0}, // LuaLogisticContainerControlBehavior::luaWriteEmptySlotsSignal
+    {0x0f8adc0, 0x0f84c30,  6, 0}, // LuaControlBehavior::luaWriteInputNetworks
+    {0x0f8af30, 0x0f84da0,  6, 0}, // LuaControlBehavior::luaWriteOutputNetworks
+    {0x0f8aff0, 0x0f84e60,  5, 0}, // LuaControlBehavior::luaWriteCondition
+    {0x0f8bf50, 0x0f85dc0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaSetCondition
+    {0x0f8c150, 0x0f85fc0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaAddCondition
+    {0x0f8c360, 0x0f861d0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaRemoveCondition
+    {0x0f8c680, 0x0f864f0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaSetOutput
+    {0x0f8c870, 0x0f866e0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaAddOutput
+    {0x0f8ca70, 0x0f868e0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaRemoveOutput
+    {0x0f8cd90, 0x0f86c00,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaSetElseOutput
+    {0x0f8cf80, 0x0f86df0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaAddElseOutput
+    {0x0f8d180, 0x0f86ff0,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaRemoveElseOutput
+    {0x0f8d3b0, 0x0f87220,  5, 0}, // LuaDeciderCombinatorControlBehavior::luaWriteParameters
+    {0x0f8dee0, 0x0f87d50,  5, 0}, // LuaDisplayPanelControlBehavior::luaAddRecord
+    {0x0f8e530, 0x0f883a0,  5, 0}, // LuaDisplayPanelControlBehavior::luaRemoveRecord
+    {0x0f8e720, 0x0f88590,  5, 0}, // LuaDisplayPanelControlBehavior::luaMoveRecord
+    {0x0f8ec20, 0x0f88a90,  5, 0}, // LuaDisplayPanelControlBehavior::luaSetRecord
+    {0x0f8f2c0, 0x0f89130,  5, 0}, // LuaDisplayPanelControlBehavior::luaWriteRecords
+    {0x0f8ffe0, 0x0f89e50,  5, 0}, // LuaFurnaceControlBehavior::luaWriteReadFuel
+    {0x0f900e0, 0x0f89f50,  5, 0}, // LuaFurnaceControlBehavior::luaWriteCircuitReadIngredients
+    {0x0f901b0, 0x0f8a020,  5, 0}, // LuaFurnaceControlBehavior::luaWriteCircuitReadRecipeFinished
+    {0x0f90230, 0x0f8a0a0,  5, 0}, // LuaFurnaceControlBehavior::luaWriteCircuitRecipeFinishedSignal
+    {0x0f90370, 0x0f8a1e0,  5, 0}, // LuaFurnaceControlBehavior::luaWriteCircuitReadWorking
+    {0x0f904e0, 0x0f8a350,  5, 0}, // LuaGenericOnOffControlBehavior::luaWriteCircuitEnableDisable
+    {0x0f90590, 0x0f8a400,  8, 4}, // LuaLogisticContainerControlBehavior::luaWriteCircuitCondition
+    {0x0f90620, 0x0f8a490,  5, 0}, // LuaGenericOnOffControlBehavior::luaWriteConnectToLogisticNetwork
+    {0x0f906c0, 0x0f8a530,  8, 4}, // LuaGenericOnOffControlBehavior::luaWriteLogisticCondition
+    {0x0f914e0, 0x0f8b350,  5, 0}, // LuaInserterControlBehavior::luaWriteCircuitSetFilters
+    {0x0f915b0, 0x0f8b420,  5, 0}, // LuaInserterControlBehavior::luaWriteCircuitReadHandMode
+    {0x0f916d0, 0x0f8b540,  5, 0}, // LuaInserterControlBehavior::luaWriteCircuitSetStackSize
+    {0x0f91750, 0x0f8b5c0,  5, 0}, // LuaInserterControlBehavior::luaWriteCircuitStackControlInputSignalID
+    {0x0f92f80, 0x0f8cdf0,  5, 0}, // LuaLampControlBehavior::luaWriteUseColors
+    {0x0f93010, 0x0f8ce80,  5, 0}, // LuaLampControlBehavior::luaWriteColorMode
+    {0x0f930f0, 0x0f8cf60,  5, 0}, // LuaLampControlBehavior::luaWriteRedSignal
+    {0x0f931f0, 0x0f8d060,  5, 0}, // LuaLampControlBehavior::luaWriteGreenSignal
+    {0x0f932c0, 0x0f8d130,  5, 0}, // LuaLampControlBehavior::luaWriteBlueSignal
+    {0x0f933c0, 0x0f8d230,  5, 0}, // LuaLampControlBehavior::luaWriteRgbSignal
+    {0x0f94450, 0x0f8e2c0,  5, 0}, // LuaLogisticContainerControlBehavior::luaWriteCircuitConditionEnabled
+    {0x0f94570, 0x0f8e3e0,  5, 0}, // LuaLogisticContainerControlBehavior::luaWriteSetRequests
+    {0x0f94cc0, 0x0f8eb30,  5, 0}, // LuaMiningDrillControlBehavior::luaWriteResourceReadMode
+    {0x0f94d70, 0x0f8ebe0,  5, 0}, // LuaMiningDrillControlBehavior::luaWriteCircuitReadResources
+    {0x0f9d1f0, 0x0f97060,  5, 0}, // LuaTransportBeltControlBehavior::luaWriteReadContents
+    {0x0f9d2e0, 0x0f97150,  5, 0}, // LuaTransportBeltControlBehavior::luaWriteReadContentsMode
+    {0x1183110, 0x1180e50,  5, 0}, // CircuitWireConnector::deallocateNetwork
+    {0x1183200, 0x1180f40,  5, 0}, // CircuitWireConnector::leaveNetwork
+    {0x11833a0, 0x11810e0,  5, 0}, // CircuitWireConnector::propagateNetworkChange
+    {0x11836d0, 0x1181410,  5, 0}, // CircuitWireConnector::onRealWireAdded
+    {0x1183880, 0x11815c0,  5, 0}, // CircuitWireConnector::onRealWireRemoved
 };
 
 FA_INLINE int cb_skip_empty(const uint8_t *v) {
@@ -1349,87 +1438,6 @@ static void fa_cb_skip_format_stats(char *buf, size_t cap) {
     }
 }
 
-static size_t cb_skip_emit_inval_stub(uintptr_t addr, size_t func_len,
-                                      uint8_t *slot, size_t slot_cap,
-                                      uint64_t dirty_addr, uint64_t extra_addr,
-                                      size_t need_bytes) {
-    if (!addr || func_len < need_bytes || !slot || slot_cap < 48U) return 0;
-    const uint8_t *src = (const uint8_t *)addr;
-    size_t pos = 0;
-    uint8_t reloc[32];
-    uint32_t ins_offs[16];
-    uint32_t ins_lens[16];
-    uint8_t  ins_rip[16];
-    int32_t  ins_disp[16];
-    uint32_t nins = 0;
-
-    while (pos < need_bytes) {
-        if (nins >= 16U || pos >= sizeof(reloc)) return 0;
-        X86Insn ins;
-        if (!x86_decode_insn(src + pos, func_len - pos, &ins) || !ins.len ||
-            ins.is_branch || ins.pfx_other || ins.has_lock) {
-            return 0;
-        }
-        if (pos + ins.len > sizeof(reloc)) return 0;
-        memcpy(reloc + pos, src + pos, ins.len);
-        ins_offs[nins] = (uint32_t)pos;
-        ins_lens[nins] = (uint32_t)ins.len;
-        ins_rip[nins]  = (uint8_t)(ins.is_rip_rel ? 1U : 0U);
-        ins_disp[nins] = ins.disp;
-        nins++;
-        pos += ins.len;
-    }
-
-    // Header:
-    //   mov r11, dirty_addr         (49 bb <8>)        = 10 bytes
-    //   mov dword ptr [r11], 1      (41 c7 03 01 00 00 00) = 7 bytes
-    //   [optional extra_addr store]                    = 17 bytes
-    //   [relocated stolen bytes]                        = pos bytes
-    //   jmp qword ptr [rip+0] <ret> (ff 25 00 00 00 00 <8>) = 14 bytes
-    size_t total = 17U + (extra_addr ? 17U : 0U) + pos + 14U;
-    if (total > slot_cap) return 0;
-
-    size_t o = 0;
-    slot[o++] = 0x49; slot[o++] = 0xbb;
-    memcpy(slot + o, &dirty_addr, 8); o += 8;
-    slot[o++] = 0x41; slot[o++] = 0xc7; slot[o++] = 0x03;
-    slot[o++] = 0x01; slot[o++] = 0x00; slot[o++] = 0x00; slot[o++] = 0x00;
-    if (extra_addr) {
-        slot[o++] = 0x49; slot[o++] = 0xbb;
-        memcpy(slot + o, &extra_addr, 8); o += 8;
-        slot[o++] = 0x41; slot[o++] = 0xc7; slot[o++] = 0x03;
-        slot[o++] = 0x01; slot[o++] = 0x00; slot[o++] = 0x00; slot[o++] = 0x00;
-    }
-
-    size_t code_base = o;
-    memcpy(slot + code_base, reloc, pos);
-    for (uint32_t k = 0; k < nins; k++) {
-        if (!ins_rip[k]) continue;
-        uint32_t ilen = ins_lens[k];
-        if (ilen < 4U) return 0;
-        uintptr_t target = addr + ins_offs[k] + ilen + (uintptr_t)(intptr_t)ins_disp[k];
-        if (target >= addr && target < addr + pos) return 0;
-        intptr_t rel = (intptr_t)target - (intptr_t)(slot + code_base + ins_offs[k] + ilen);
-        if (rel < INT32_MIN || rel > INT32_MAX) return 0;
-        int32_t nd = (int32_t)rel;
-        memcpy(slot + code_base + ins_offs[k] + ilen - 4U, &nd, 4);
-    }
-    o += pos;
-
-    FaPatch back = fa_jump_patch((uintptr_t)(slot + o), addr + pos);
-    memcpy(slot + o, back.bytes, back.size);
-    return pos;
-}
-
-static uint32_t cb_skip_inval_rva_2128(uint32_t sa_rva) {
-    if (fa_2128 != FA_2128_STEAM) return sa_rva;
-    if (sa_rva >= 0x0260000U && sa_rva < 0x0277000U) return sa_rva - 0x55e0U;
-    if (sa_rva >= 0x0277000U && sa_rva < 0x02b0000U) return sa_rva - 0x5580U;
-    if (sa_rva >= 0x0f80000U && sa_rva < 0x0fa0000U) return sa_rva - 0x6190U;
-    if (sa_rva >= 0x1180000U && sa_rva < 0x1190000U) return sa_rva - 0x22c0U;
-    return 0U;
-}
-
 static void install_cb_skip_detours(void) {
     if (!fa_2128 || cfg_cb_skip <= 0 || !cb_detour_active || cb_skip_active) return;
 
@@ -1443,94 +1451,15 @@ static void install_cb_skip_detours(void) {
         return;
     }
 
-    uint8_t *stub_page = fa_alloc_exec_page(exe_base + 0x280000U, FA_CB_SKIP_STUB_SZ);
-    if (!stub_page) {
+    fa_cb_skip.inval_count = (uint32_t)(sizeof(cb_edit_sites) / sizeof(cb_edit_sites[0]));
+    if (!fa_mark_sites(cb_edit_sites, fa_cb_skip.inval_count, &cb_skip.dirty)) {
+        static const char msg[] = "[FA-WIN] warn: incomplete circuit edit hooks, skipping disabled\n";
+        write_stderr_raw(msg, sizeof(msg) - 1);
+        fa_cb_skip.inval_failed = fa_cb_skip.inval_count;
         fa_cb_skip.fail_step = 2;
         return;
     }
-
-    size_t nspec = sizeof(fa_cb_skip_inval_specs) / sizeof(fa_cb_skip_inval_specs[0]);
-    uint32_t max_slots = FA_CB_SKIP_STUB_SZ / FA_CB_SKIP_SLOT_SZ;
-
-    FaPatch patches[256];
-    uint8_t is_req[256];
-    uint32_t seen_rva[256];
-    uint32_t n_seen = 0;
-    uint32_t n_patch = 0;
-    uint64_t dirty_addr = (uint64_t)(uintptr_t)&cb_skip.dirty;
-
-    for (size_t i = 0; i < nspec && n_patch < max_slots; i++) {
-        const FaCbSkipInvalSpec *sp = &fa_cb_skip_inval_specs[i];
-        uint32_t rva = cb_skip_inval_rva_2128(sp->rva);
-        if (!rva) {
-            if (sp->required) {
-                fa_cb_skip.fail_step = (int)(10 + i);
-                VirtualFree(stub_page, 0, MEM_RELEASE);
-                return;
-            }
-            fa_cb_skip.inval_failed++;
-            continue;
-        }
-        int dup = 0;
-        for (uint32_t j = 0; j < n_seen; j++) {
-            if (seen_rva[j] == rva) { dup = 1; break; }
-        }
-        if (dup) continue;
-        seen_rva[n_seen++] = rva;
-        fa_cb_skip.inval_count++;
-
-        uintptr_t addr = exe_base + rva;
-        uint8_t *slot = stub_page + (size_t)n_patch * FA_CB_SKIP_SLOT_SZ;
-        intptr_t rel5 = (intptr_t)(uintptr_t)slot - (intptr_t)(addr + 5U);
-        int use_rel5 = (rel5 >= INT32_MIN && rel5 <= INT32_MAX);
-        size_t need = use_rel5 ? 5U : 14U;
-
-        if (!cb_skip_emit_inval_stub(addr, sp->len, slot, FA_CB_SKIP_SLOT_SZ, dirty_addr, 0, need)) {
-            if (sp->required) {
-                fa_cb_skip.fail_step = (int)(10 + i);
-                VirtualFree(stub_page, 0, MEM_RELEASE);
-                return;
-            }
-            fa_cb_skip.inval_failed++;
-            continue;
-        }
-
-        FaPatch p;
-        memset(&p, 0, sizeof(p));
-        p.addr = addr;
-        p.data = 0;
-        if (use_rel5) {
-            int32_t d = (int32_t)rel5;
-            p.bytes[0] = 0xe9;
-            memcpy(p.bytes + 1, &d, 4);
-            p.size = 5;
-        } else {
-            p = fa_jump_patch(addr, (uintptr_t)slot);
-        }
-        is_req[n_patch]      = sp->required;
-        patches[n_patch]     = p;
-        n_patch++;
-    }
-
-    if (!fa_seal_code(stub_page, FA_CB_SKIP_STUB_SZ)) {
-        fa_cb_skip.fail_step = 3;
-        VirtualFree(stub_page, 0, MEM_RELEASE);
-        return;
-    }
-
-    uint32_t installed = 0;
-    for (uint32_t i = 0; i < n_patch; i++) {
-        if (!fa_apply_patches(&patches[i], 1)) {
-            if (is_req[i]) {
-                fa_cb_skip.fail_step = (int)(200 + i);
-                return;
-            }
-            fa_cb_skip.inval_failed++;
-            continue;
-        }
-        installed++;
-    }
-    fa_cb_skip.inval_installed = installed;
+    fa_cb_skip.inval_installed = fa_cb_skip.inval_count;
 
     // Hook ControlBehaviorManager::prepare (vtable slot 0)
     patch_iat_entry((void **)(fa_cbm.slot - 1),

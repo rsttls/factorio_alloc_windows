@@ -81,3 +81,74 @@ static uint8_t *fa_inside_bridge(uintptr_t site, size_t span,
     VirtualFree(page, 0, MEM_RELEASE);
     return NULL;
 }
+
+// The two fingerprinted images have identical instruction boundaries at
+// these sites. Spans were checked against the PDB functions and disassembly.
+// branch is the one-based offset of a relative jump, zero for linear code.
+typedef struct {
+    uint32_t standalone, steam;
+    uint8_t span, branch;
+} FaMarkSite;
+
+static int fa_mark_sites(const FaMarkSite *sites, size_t count, volatile int32_t *dirty) {
+    enum { stride = 80 };
+    FaPatch patches[256];
+    if (!fa_2128 || !count || count > 256) return 0;
+    uint8_t *page = fa_alloc_exec_page(exe_base, count * stride);
+    if (!page) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const FaMarkSite *site = sites + i;
+        uintptr_t pc = exe_base + (fa_2128 == FA_2128_STEAM ? site->steam : site->standalone);
+        const uint8_t *src = (const uint8_t *)pc;
+        uint8_t *p = page + i * stride;
+        intptr_t delta = (intptr_t)p - (intptr_t)(pc + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX || site->span < 5 ||
+            site->span > 16 || !exe_text_range(pc, site->span)) goto fail;
+        int32_t rel = (int32_t)delta;
+        FaPatch patch = {pc, {0xe9}, 5, 0};
+        memcpy(patch.bytes + 1, &rel, 4);
+        patches[i] = patch;
+
+        // Preserve flags and R11. All readers consume the aligned flag
+        // with an interlocked exchange before consulting cached state.
+        memcpy(p, "\x41\x53\x49\xbb", 4);
+        memcpy(p + 4, &dirty, 8);
+        memcpy(p + 12, "\x41\xc7\x03\x01\0\0\0\x41\x5b", 9);
+        p += 21;
+        unsigned copied = 0;
+        if (site->branch) {
+            unsigned off = site->branch - 1;
+            if (off >= site->span) goto fail;
+            memcpy(p, src, off);
+            p += off;
+            const uint8_t *j = src + off;
+            unsigned len;
+            int32_t disp;
+            if (j[0] == 0xe9) {
+                len = 5;
+                memcpy(&disp, j + 1, 4);
+            } else if ((j[0] & 0xf0) == 0x70 || (j[0] == 0x0f && (j[1] & 0xf0) == 0x80)) {
+                // Invert the condition and skip over the absolute taken jump.
+                len = j[0] == 0x0f ? 6 : 2;
+                if (len == 6) memcpy(&disp, j + 2, 4);
+                else disp = (int8_t)j[1];
+                *p++ = (uint8_t)(0x70 | ((j[len == 6 ? 1 : 0] ^ 1) & 15));
+                *p++ = 14;
+            } else goto fail;
+            copied = off + len;
+            uintptr_t target = pc + copied + disp;
+            if (copied > site->span || target - pc < site->span || !pc_in_exe_text(target)) goto fail;
+            FaPatch taken = fa_jump_patch((uintptr_t)p, target);
+            memcpy(p, taken.bytes, 14);
+            p += 14;
+        }
+        memcpy(p, src + copied, site->span - copied);
+        p += site->span - copied;
+        FaPatch back = fa_jump_patch((uintptr_t)p, pc + site->span);
+        memcpy(p, back.bytes, 14);
+    }
+    if (fa_seal_code(page, count * stride) && fa_apply_patches(patches, count)) return 1;
+fail:
+    VirtualFree(page, 0, MEM_RELEASE);
+    return 0;
+}

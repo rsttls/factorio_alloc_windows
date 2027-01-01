@@ -1449,10 +1449,10 @@ static FaPatch fa_jump_patch(uintptr_t addr, uintptr_t target) {
 // Startup only. Prepare every affected page before changing any site, including
 // the manager's vtable slot. Restore each page's own protection on every exit.
 static int fa_apply_patches(const FaPatch *patches, size_t count) {
-    struct { void *base; DWORD prot; } pages[18];
+    struct { void *base; DWORD prot; } pages[512];
     size_t n = 0;
     int ok = 0;
-    if (!count || count > 9) return 0;
+    if (!count || count > 256) return 0;
     for (size_t i = 0; i < count; i++) {
         const FaPatch *p = patches + i;
         if (!p->addr || !p->size || p->size > sizeof(p->bytes) || p->addr > UINTPTR_MAX - p->size ||
