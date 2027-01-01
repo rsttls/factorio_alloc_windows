@@ -9,8 +9,8 @@
 static NOINLINE void test_hooks(void) {
     void *p = HeapAlloc(heap, 0, 600), *q = malloc(600);
     REQUIRE(p && q, "no memory");
-    // Windows itself reports 600
-    CHECK(HeapSize(heap, 0, p) == 704, "HeapSize is %llu, the heap is not replaced", (ull)HeapSize(heap, 0, p));
+    // Windows itself reports 600, the preset packs the slots from 592 to 624 bytes (FA_PACK_21)
+    CHECK(HeapSize(heap, 0, p) == 624, "HeapSize is %llu, the heap is not replaced", (ull)HeapSize(heap, 0, p));
     CHECK(_msize(q) >= 600, "size of a malloc");
     CHECK(HeapFree(heap, 0, p), "HeapFree");
     free(q);
