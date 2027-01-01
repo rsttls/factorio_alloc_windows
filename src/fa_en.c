@@ -1361,7 +1361,7 @@ int en_log_matches(const EnSparseSlot *ent, const uint32_t *log, double drain, d
 FA_AVX2_INLINE
 void fa_esg_ud_sparse_impl(void *g_ptr, double factor, void *stats_ptr, int skip_eq, int do_pf) {
     EnSparseCtx *ctx = tls_en_sp_ctx;
-    EnSparseSlot ent;
+    EnSparseSlot ent = {0};
     if (en_lazy_active && ctx && ctx->depth == 1 && en_lazy_ud(g_ptr, factor, stats_ptr)) return;
     int found = ctx && ctx->depth == 1 && en_sp_take(ctx, g_ptr, &ent);
     if (factor <= 1e-9) return;
