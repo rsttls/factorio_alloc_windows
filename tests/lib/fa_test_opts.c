@@ -356,7 +356,17 @@ static USHORT eol_nframes;
 static void __cdecl test_trace_update(void *receiver) {
     (void)receiver;
     *test_iterator = test_sentinel;
-    eol_nframes = CaptureStackBackTrace(0, 32, eol_frames, NULL);
+    // Unwind as an exception does, CaptureStackBackTrace stops at code registered at runtime
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    for (eol_nframes = 0; eol_nframes < 32 && c.Rip; ) {
+        DWORD64 base, frame;
+        void *data;
+        RUNTIME_FUNCTION *rf = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+        if (!rf) break;
+        eol_frames[eol_nframes++] = (void *)(uintptr_t)c.Rip;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, rf, &c, &data, &frame, NULL);
+    }
 }
 
 static uint32_t __cdecl test_trace_loop(void *head, void **iter) {
