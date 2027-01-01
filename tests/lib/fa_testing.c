@@ -125,7 +125,16 @@ FA_EXPORT int __cdecl fa_test_preset(int expected) {
     int cbsk = (expected == 6) ? 3 : (rel ? 1 : (enabled ? 3 : 0));
     int eols = (expected == 6) ? 0 : (rel ? 7 : 0);
     return cfg_all_opt == all && cfg_relaxed == rel &&
-           cfg_cb_opt == cb && cfg_cb_skip == cbsk &&
+           cfg_cb_opt == cb && cfg_cb_skip == cbsk && cfg_cb_prep == (enabled && cbsk == 3) &&
+           cfg_en_lazy == enabled * 3 && cfg_en_lazy_min == 64 &&
+           cfg_eol_pred == enabled && cfg_radar_queue == enabled &&
+           cfg_craft_flow == enabled && cfg_craft_step == enabled && cfg_craft_items == enabled &&
+           cfg_orbit_slots == enabled && cfg_hub_counts == enabled && cfg_ac_spawn == enabled &&
+           cfg_ins_stacks == enabled && cfg_tl_schedule == enabled &&
+           cfg_repack == enabled * 2 && cfg_pack_21 == enabled * 3 &&
+           !en_lazy_active && !eol_pred_active && !rq_cache && !craft_flow_active &&
+           !craft_step_active && !craft_items_active && !orbit_active && !hub_counts_active &&
+           !ac_spawn_active && !ins_stacks_active && !tl_schedule_active && !repack_active &&
            cfg_en_opt == enabled && cfg_en_sparse == enabled && cfg_en_window == enabled &&
            cfg_eol_opt == enabled * 2 && cfg_eol_win == enabled * 4 &&
            cfg_eol_sort == eols && cfg_eol_sort_period == 64 &&

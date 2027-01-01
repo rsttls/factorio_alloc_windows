@@ -98,10 +98,16 @@ suite_quick() {
     run "preset alias off" 60 fa_test.dll FA_OPT_ALL=0 -- factorio_preset 0
     run "preset explicit overrides" 60 fa_test.dll FA_ALL_OPT=0 FA_OPT_ALL=1 FA_CB_OPT=3 FA_CB_SKIP=3 \
         FA_EN_OPT=1 FA_EN_SPARSE=1 FA_EN_WINDOW=1 FA_EOL_OPT=2 FA_RADAR_OPT=1 FA_RADAR_SCAN=4 \
-        FA_AC_BLEND=2 FA_AC_NURBS=1 FA_EOL_WIN=4 FA_CHART_BATCH=1 -- factorio_preset 2
+        FA_AC_BLEND=2 FA_AC_NURBS=1 FA_EOL_WIN=4 FA_CHART_BATCH=1 \
+        FA_EN_LAZY=3 FA_EOL_PRED=1 FA_RADAR_QUEUE=1 FA_CB_PREP=1 FA_AC_SPAWN=1 \
+        FA_CRAFT_FLOW=1 FA_CRAFT_ITEMS=1 FA_CRAFT_STEP=1 FA_ORBIT_SLOTS=1 FA_HUB_COUNTS=1 \
+        FA_INS_STACKS=1 FA_TL_SCHEDULE=1 FA_PACK_21=3 FA_REPACK=2 -- factorio_preset 2
     run "preset disable overrides" 60 fa_test.dll FA_ALL_OPT=1 FA_OPT_ALL=0 FA_CB_OPT=0 FA_CB_SKIP=0 \
         FA_EN_OPT=0 FA_EN_SPARSE=0 FA_EN_WINDOW=0 FA_EOL_OPT=0 FA_RADAR_OPT=0 FA_RADAR_SCAN=0 \
-        FA_AC_BLEND=0 FA_AC_NURBS=0 FA_EOL_WIN=0 FA_CHART_BATCH=0 -- factorio_preset 3
+        FA_AC_BLEND=0 FA_AC_NURBS=0 FA_EOL_WIN=0 FA_CHART_BATCH=0 \
+        FA_EN_LAZY=0 FA_EOL_PRED=0 FA_RADAR_QUEUE=0 FA_CB_PREP=0 FA_AC_SPAWN=0 \
+        FA_CRAFT_FLOW=0 FA_CRAFT_ITEMS=0 FA_CRAFT_STEP=0 FA_ORBIT_SLOTS=0 FA_HUB_COUNTS=0 \
+        FA_INS_STACKS=0 FA_TL_SCHEDULE=0 FA_PACK_21=0 FA_REPACK=0 -- factorio_preset 3
     run "preset relaxed on" 60 fa_test.dll FA_RELAXED=1 -- factorio_preset 4
     run "preset relaxed only" 60 fa_test.dll FA_ALL_OPT=0 FA_RELAXED=1 -- factorio_preset 5
     run "preset relaxed overrides" 60 fa_test.dll FA_RELAXED=1 FA_CB_SKIP=3 FA_EOL_SORT=0 -- factorio_preset 6

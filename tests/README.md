@@ -98,7 +98,7 @@ The script clears inherited `FA_*` settings and runs unmodified Factorio first. 
 
 | Run | What it checks |
 | :--- | :--- |
-| `default` | With `FA_ALL_OPT` unset, all twelve modes activate, including eight entity loops. |
+| `default` | With `FA_ALL_OPT` unset, the Windows preset activates, including nine entity loops. |
 | `allocator` | `FA_ALL_OPT=0` keeps the allocator and turns all twelve game modes off. |
 | `workers` | `FA_EN_WINDOW_MIN=256` exercises parallel work on the small map. `FA_RADAR_SCAN=0` leaves chart lookups active. |
 | `verify` | Explicit `FA_ALL_OPT=1` with sparse and parallel verification, a lower worker threshold and deeper entity prefetching. Both verification counters must show checks with zero mismatches. |
