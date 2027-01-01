@@ -31,6 +31,7 @@ ulimit -c 0
 
 pass=0
 fail=0
+skip=0
 failed=()
 
 # Tests at a time: JOBS, or the -jN of make, or one for each CPU thread
@@ -70,6 +71,7 @@ section() {
 
 # run NAME TIMEOUT LIB [VAR=value...] -- test [argument...]
 run() {
+    if [ "$MODE" = all_features ] && [[ $1 == *random_* ]]; then skip=$((skip + 1)); return; fi
     local name=$1 limit=$2 lib=$3
     shift 3
     local vars=("FA_TEST_LIB=$lib")
@@ -218,11 +220,12 @@ case "$MODE" in
     full)   suite_quick; suite_full ;;
     matrix) suite_matrix ;;
     all)    suite_quick; suite_full; suite_matrix ;;
-    *)      echo "unknown mode $MODE, use quick, full, matrix or all"; exit 2 ;;
+    all_features) suite_quick; suite_matrix ;;
+    *)      echo "unknown mode $MODE, use quick, all_features, full, matrix or all"; exit 2 ;;
 esac
 results all
 
 echo
-echo "passed $pass, failed $fail"
+echo "passed $pass, failed $fail, skipped $skip"
 for f in "${failed[@]}"; do echo "  failed: $f"; done
 [ "$fail" -eq 0 ]

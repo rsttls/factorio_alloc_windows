@@ -8,10 +8,12 @@ From the repository root, use MinGW-w64, GNU Make and Bash. The runner defaults 
 
 ```bash
 cd tests
-make test            # build and run the quick suite, including opts
+make test            # build everything and run all tests but the randomized runs
+make quick           # the same with the quick suite
 ./run.sh full        # quick suite plus long randomized runs
 ./run.sh matrix      # quick tests across 23 combinations of FA_* flags
 ./run.sh all         # everything above
+./run.sh all_features # all without random_* and the other long runs, as make test
 ```
 
 As many tests as the CPU has threads run side by side. `-j8` of `make` or `JOBS=8` of `run.sh` sets another number, `JOBS=1` runs them one after the other.

@@ -42,10 +42,10 @@ $(B)/factorio_proxy.exe: LDLIBS := -lversion
 $(B):
 	mkdir -p $@
 
-test quick: all
-	bash run.sh quick
+test: all
+	bash run.sh all_features
 
-full matrix: all
+quick full matrix: all
 	bash run.sh $@
 
 clean:
