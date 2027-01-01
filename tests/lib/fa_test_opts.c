@@ -350,6 +350,81 @@ static int test_entities(void) {
     return 0;
 }
 
+static void *eol_frames[32];
+static USHORT eol_nframes;
+
+static void __cdecl test_trace_update(void *receiver) {
+    (void)receiver;
+    *test_iterator = test_sentinel;
+    eol_nframes = CaptureStackBackTrace(0, 32, eol_frames, NULL);
+}
+
+static uint32_t __cdecl test_trace_loop(void *head, void **iter) {
+    return eol_simple_impl(head, iter, test_trace_update, EOL_IDX_LAB, 0xb8, 0);
+}
+
+// An exception thrown by an update leaves through the function which had the loop
+static int test_eol_unwind(void) {
+    static const uint8_t enter[] = {
+        0x53, 0x56, 0x57, 0x55, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57, // push rbx rsi rdi rbp r12-r15
+        0x48,0x83,0xec,0x38,                                                // sub rsp, 0x38
+        0x0f,0x29,0x74,0x24,0x20,                                           // movaps [rsp+0x20], xmm6
+        0x48,0x89,0xcb, 0x48,0x89,0xce, 0x49,0x89,0xd4, 0x49,0x89,0xd6      // rbx = rsi = rcx, r12 = r14 = rdx
+    };
+    static const uint8_t leave[] = {
+        0x0f,0x28,0x74,0x24,0x20, 0x48,0x83,0xc4,0x38,
+        0x41,0x5f, 0x41,0x5e, 0x41,0x5d, 0x41,0x5c, 0x5d, 0x5f, 0x5e, 0x5b, 0xc3
+    };
+    static const uint8_t count[3][3] = {{0x89,0xf8,0x90}, {0x89,0xe8,0x90}, {0x44,0x89,0xe8}}; // mov eax, edi / ebp / r13d
+    static const uint8_t unwind[] = {
+        1, 16, 9, 0,
+        16,0x62, 12,0xf0, 10,0xe0, 8,0xd0, 6,0xc0, 4,0x50, 3,0x70, 2,0x60, 1,0x30, 0,0 // sub rsp, then the pushes
+    };
+    enum { LOOP = 0x40, EXIT = LOOP + 0x40, UNWIND = 0x100, TABLE = 0x180 };
+    static uint8_t node[640];
+    static void *head, *iter;
+    for (unsigned kind = 0; kind < 3; kind++) {
+        uint8_t *page = fa_alloc_exec_page((uintptr_t)test_trace_loop, 4096);
+        OPT_CHECK(page);
+        memset(page, 0x90, UNWIND);
+        memcpy(page, enter, sizeof(enter));
+        memset(page + LOOP, 0xcc, EXIT - LOOP);
+        memcpy(page + EXIT, count[kind], 3);
+        memcpy(page + EXIT + 3, leave, sizeof(leave));
+        memcpy(page + UNWIND, unwind, sizeof(unwind));
+        RUNTIME_FUNCTION *rf = (RUNTIME_FUNCTION *)(void *)(page + TABLE);
+        rf->BeginAddress = 0;
+        rf->EndAddress = EXIT + 3 + sizeof(leave);
+        rf->UnwindData = UNWIND;
+        FaEolBridge bridge = {(uintptr_t)page + LOOP, (uintptr_t)page + EXIT, 1, (uint8_t)kind};
+        FaPatch patch;
+        OPT_CHECK(eol_bridge_patch(&bridge, (uintptr_t)test_trace_loop, &patch));
+        OPT_CHECK(fa_apply_patches(&patch, 1) && fa_seal_code(page, 4096));
+        OPT_CHECK(RtlAddFunctionTable(rf, 1, (DWORD64)(uintptr_t)page));
+
+        head = node + 0xb8;
+        *(void **)head = &head;
+        test_iterator = &iter;
+        test_sentinel = &head;
+        eol_nframes = 0;
+        uint32_t n = ((uint32_t (__cdecl *)(void *, void **))(uintptr_t)page)(&head, &iter);
+        OPT_CHECK(n == 1 && iter == &head);
+        void *module, *frame;
+        OPT_CHECK(RtlPcToFileHeader((void *)(uintptr_t)test_trace_loop, &module));
+        USHORT i = 0;
+        while (i < eol_nframes && (uintptr_t)eol_frames[i] - (uintptr_t)page >= 4096) i++;
+        // The frame of the loop, then its caller in this library again
+        OPT_CHECK(i + 1 < eol_nframes && (uintptr_t)eol_frames[i] - (uintptr_t)page < EXIT);
+        OPT_CHECK(RtlPcToFileHeader(eol_frames[i + 1], &frame) && frame == module);
+        RtlDeleteFunctionTable(rf);
+        VirtualFree(page, 0, MEM_RELEASE);
+
+        bridge.exit_addr = bridge.entry_addr + patch.size - 1;
+        OPT_CHECK(!eol_bridge_patch(&bridge, (uintptr_t)test_trace_loop, &patch));
+    }
+    return 0;
+}
+
 typedef struct {
     uintptr_t *vt;
     uint32_t   id;
@@ -1130,6 +1205,7 @@ FA_EXPORT int __cdecl fa_test_opts(void) {
     if (!err) err = test_craft_flow();
     if (!err) err = test_priority_table();
     if (!err) err = test_entities();
+    if (!err) err = test_eol_unwind();
     if (!err) err = test_eol_sort();
     if (!err) err = test_eol_pred();
     if (!err) err = test_cb_skip();

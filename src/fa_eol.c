@@ -543,44 +543,35 @@ static uint32_t __cdecl fa_eol_radar_d3(void *s, void **it) { return eol_simple_
 
 #include "fa_eol_pred.c"
 
-static void build_eol_bridge(const FaEolBridge *b, void *c_loop_fn, uint8_t *br) {
-    size_t o = 0;
-    // Win64 ABI: sub rsp, 0x20; mov rcx, sent; mov rdx, iter; movabs rax, fn; call rax; add rsp, 0x20
-    if (b->kind == 2U) {
-        // Asteroid helper expects xmm6 = 0.0 on exit
-        br[o++] = 0x0f; br[o++] = 0x57; br[o++] = 0xf6; // xorps xmm6, xmm6
-    }
-    br[o++] = 0x48; br[o++] = 0x83; br[o++] = 0xec; br[o++] = 0x20;
-    if (b->kind == 0U) {
-        // rcx = rbx, rdx = r12
-        br[o++] = 0x48; br[o++] = 0x89; br[o++] = 0xd9;
-        br[o++] = 0x4c; br[o++] = 0x89; br[o++] = 0xe2;
-    } else if (b->kind == 1U) {
-        // rcx = rsi, rdx = r14
-        br[o++] = 0x48; br[o++] = 0x89; br[o++] = 0xf1;
-        br[o++] = 0x4c; br[o++] = 0x89; br[o++] = 0xf2;
-    } else {
-        // rcx = rsi, rdx = r12
-        br[o++] = 0x48; br[o++] = 0x89; br[o++] = 0xf1;
-        br[o++] = 0x4c; br[o++] = 0x89; br[o++] = 0xe2;
-    }
-    br[o++] = 0x48; br[o++] = 0xb8;
-    uint64_t fn = (uint64_t)(uintptr_t)c_loop_fn;
-    memcpy(br + o, &fn, 8); o += 8;
-    br[o++] = 0xff; br[o++] = 0xd0; // call rax
-    br[o++] = 0x48; br[o++] = 0x83; br[o++] = 0xc4; br[o++] = 0x20;
-    if (b->kind == 0U) {
-        br[o++] = 0x89; br[o++] = 0xc7; // mov edi, eax
-    } else if (b->kind == 1U) {
-        br[o++] = 0x89; br[o++] = 0xc5; // mov ebp, eax
-        br[o++] = 0x45; br[o++] = 0x31; br[o++] = 0xff; // xor r15d, r15d
-    } else {
-        br[o++] = 0x41; br[o++] = 0x89; br[o++] = 0xc5; // mov r13d, eax
-    }
-    br[o++] = 0xff; br[o++] = 0x25; br[o++] = 0; br[o++] = 0; br[o++] = 0; br[o++] = 0;
-    uint64_t ex = (uint64_t)b->exit_addr;
-    memcpy(br + o, &ex, 8);
-
+// Calls the C loop from the start of the loop it replaces. A stub elsewhere would
+// have no unwind info, and an exception which leaves an update has to pass this
+// frame, for example when a mod fails in an event raised by a radar or a lab.
+static int eol_bridge_patch(const FaEolBridge *b, uintptr_t loop, FaPatch *patch) {
+    static const struct { uint8_t args[9], result[6]; uint8_t nargs, nresult; } kinds[] = {
+        // rcx = rbx, rdx = r12, edi = count
+        {{0x48,0x89,0xd9, 0x4c,0x89,0xe2}, {0x89,0xc7}, 6, 2},
+        // rcx = rsi, rdx = r14, ebp = count, r15d = 0
+        {{0x48,0x89,0xf1, 0x4c,0x89,0xf2}, {0x89,0xc5, 0x45,0x31,0xff}, 6, 5},
+        // rcx = rsi, rdx = r12, r13d = count. The asteroid helper expects xmm6 = 0
+        {{0x0f,0x57,0xf6, 0x48,0x89,0xf1, 0x4c,0x89,0xe2}, {0x41,0x89,0xc5}, 9, 3}
+    };
+    uint8_t *p = patch->bytes;
+    memcpy(p, kinds[b->kind].args, kinds[b->kind].nargs);
+    p += kinds[b->kind].nargs;
+    *p++ = 0x48; *p++ = 0xb8; // mov rax, loop
+    memcpy(p, &loop, 8);
+    p += 8;
+    *p++ = 0xff; *p++ = 0xd0; // call rax, with the home space of the calls in the old loop
+    memcpy(p, kinds[b->kind].result, kinds[b->kind].nresult);
+    p += kinds[b->kind].nresult;
+    *p++ = 0xe9; // jmp exit
+    patch->addr = b->entry_addr;
+    patch->size = (size_t)(p - patch->bytes) + 4U;
+    patch->data = 0;
+    if (b->exit_addr < b->entry_addr + patch->size || b->exit_addr - b->entry_addr > INT32_MAX) return 0;
+    int32_t rel = (int32_t)(b->exit_addr - (b->entry_addr + patch->size));
+    memcpy(p, &rel, 4);
+    return 1;
 }
 
 static void install_eol_opt_detours(void) {
@@ -629,8 +620,6 @@ static void install_eol_opt_detours(void) {
         (void *)(uintptr_t)fa_eol_acoll_d3,
         (void *)(uintptr_t)fa_eol_radar_d3
     };
-    uint8_t *page = fa_alloc_exec_page(fa_eol.addr, 4096);
-    if (!page) return;
     int predict = fa_2128 && cfg_eol_pred && cfg_eol_opt == 2 &&
                   fa_eol.addr == exe_base + (steam ? 0x156c070 : 0x156f280);
     int pred_mask = predict ? (cfg_eol_pred_mask ? cfg_eol_pred_mask : 0x1008) : 0;
@@ -639,20 +628,15 @@ static void install_eol_opt_detours(void) {
     int count = 0;
     for (int i = 0; i < EOL_NUM_BRIDGES; i++) {
         if (!(mask & (1 << i))) continue;
-        if (!br[i].valid) goto fail;
-        uint8_t *stub = page + i * 64;
-        build_eol_bridge(&br[i], deep ? fns_d3[i] : fns_d2[i], stub);
-        patches[count++] = fa_jump_patch(br[i].entry_addr, (uintptr_t)stub);
+        if (!br[i].valid || !eol_bridge_patch(&br[i], (uintptr_t)(deep ? fns_d3[i] : fns_d2[i]), &patches[count++])) return;
     }
     if (pred_mask & 0x1000) {
         // The inline thruster loop has the same RBX/R12/EDI contract.
         FaEolBridge thr = {fa_eol.addr + 0x24d0, fa_eol.addr + 0x2537, 1, 0};
-        uint8_t *stub = page + EOL_NUM_BRIDGES * 64;
         thruster_update = exe_base + (steam ? 0x59d500 : 0x5a1ff0);
-        build_eol_bridge(&thr, (void *)(uintptr_t)fa_eol_thruster_pred, stub);
-        patches[count++] = fa_jump_patch(thr.entry_addr, (uintptr_t)stub);
+        if (!eol_bridge_patch(&thr, (uintptr_t)fa_eol_thruster_pred, &patches[count++])) return;
     }
-    if (fa_seal_code(page, 4096) && fa_apply_patches(patches, count)) {
+    if (fa_apply_patches(patches, count)) {
         eol_pred_active = pred_mask & (0x1000 | (mask & 8));
         eol_opt_count = count;
         eol_win_active = window;
@@ -663,8 +647,5 @@ static void install_eol_opt_detours(void) {
             fa_eol_pos.valid         = 1U;
             fa_eol_pos.ins_tgt_valid = (fa_eol_syms.inserter_upd == exe_base + ins_upd_rva) ? 1U : 0U;
         }
-        return;
     }
-fail:
-    VirtualFree(page, 0, MEM_RELEASE);
 }
