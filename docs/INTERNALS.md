@@ -49,7 +49,9 @@ Mode 2 can replace the last body read hint with a write hint (`PREFETCHW`) at th
 
 ### Ordered skipping
 
-`FA_CB_SKIP=3` checks the current class, connection tick, red and green change registers, pending output and class-specific state immediately before dispatch. It keeps the original batch indices and finish calls. This Windows implementation retains no network pointers across calls. It supports inserters, assemblers, agricultural towers, belts, furnaces, collectors, lamps, drills, display panels, logistic containers and arithmetic and decider combinators. Idle combinators still call their native energy source. Any unrecognized or busy behavior runs normally.
+`FA_CB_SKIP=3` groups eligible behaviors by circuit network. Network changes wake connected behaviors. The table is rebuilt after relevant edits, changes to the manager or its list, and discontinuities in the tick sequence. The edit hooks cover native setters, Lua writers and input actions. Unknown and busy behaviors run every tick. Idle combinators still consume energy.
+
+`FA_CB_PREP=1` combines always-active and woken indices in a bitmap and enumerates them in the original order. If the count differs from the expected total, dispatch falls back to the sorted merge.
 
 ## Electric networks
 
@@ -58,14 +60,17 @@ The energy hooks require AVX2 and matching `ElectricSourceGroup::getDemand` and 
 - `FA_EN_OPT=1` selects prefetching for the dense demand path. Four-source calculations keep multiplication and addition separate under partial power to preserve Factorio's rounding.
 - `FA_EN_SPARSE=1` records changed blocks during demand calculation. At full power, eligible groups can update just those blocks. If the log is unavailable, the inputs change or more than 25% of the blocks change, the group can fall back to a dense update.
 - `FA_EN_WINDOW=1` divides demand calculations between the calling thread and one helper. A window needs at least two eligible groups with non-overlapping buffers and at least 4,096 sources by default. Work is assigned largest group first. The caller consumes results in game traversal order and rechecks the input ranges before reuse.
+- `FA_EN_LAZY=3` reuses the measured demand of full beacon groups after a full-power update. The cache tracks the source range, prototype, drain and limit. Membership, network and energy edits invalidate cached results. Partial power falls back to regular updates.
 
 The SIMD and scalar paths preserve MSVC clamp operand order and the ordered comparison with the minimum factor.
 
-Sparse replay and parallel windows run within `ElectricNetworkManager::update`. They can request the shared demand hooks independently. See [diagnostic counters](TROUBLESHOOTING.md#verifying-energy-updates) for verification modes.
+Sparse replay, steady beacons and parallel windows share a single worker claim within `ElectricNetworkManager::update`. They can request the shared demand hooks independently. See [diagnostic counters](TROUBLESHOOTING.md#verifying-energy-updates) for verification modes.
 
 ## Entity updates
 
 With `FA_EOL_OPT=2`, the installer checks eight entity update loops. Each bridge prefetches upcoming nodes and entity data while updates stay on the main thread. A positive `FA_EOL_MASK` selects a subset using the [documented bit positions](CONFIGURATION.md#optional-features). If any selected loop fails validation, the group stays native.
+
+`FA_EOL_PRED=1` adds the thruster loop and predicts addresses for lab and thruster prefetches. Only the live iterator determines which entities run. The relaxed sort schedule uses the map’s entity tick and surface index.
 
 `FA_EOL_WIN=4` follows a four-node inserter window, rereading live links after each update. It selects a target using the pickup flag, held count and current stack size. Known belt and crafting-machine targets get an additional hint for the transport line or inventory. Updates always use the Win64 receiver and mutable iterator.
 

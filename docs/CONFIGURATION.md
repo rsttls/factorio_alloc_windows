@@ -57,7 +57,7 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `FA_ALL_OPT` | `1` | Request the twelve modes below. `FA_OPT_ALL` is an alias with lower priority. Setting this to `0` changes each optimization mode’s default to `0`. Individual values still take precedence. |
+| `FA_ALL_OPT` | `1` | Enable the Windows preset below. `FA_OPT_ALL` is an alias with lower priority. Setting this to `0` changes each optimization mode’s default to `0`. Individual values still take precedence. |
 | `FA_CB_OPT` | `2` AMD, `1` elsewhere | Control behavior updates (`0` native, `1` temporal prefetch, `2` non-temporal body prefetch, `3` batching alone). See [control behavior prefetching](INTERNALS.md#control-behavior-prefetching-fa_cb_opt). |
 | `FA_CB_SKIP` | `3` (`1` w/ `FA_RELAXED`) | Skip quiet circuit updates (`0` off, `1` relaxed two-segment without merge copy, `2` diagnostic shadow verifier, `3` vanilla-exact sorted merge). Requires an active `FA_CB_OPT` worker. |
 | `FA_CB_PREFETCHW` | `1` | Allow the guarded state write hint in mode `2` on supported CPUs. |
@@ -79,6 +79,31 @@ Use `FA_STATS=1` to [check which hooks installed](TROUBLESHOOTING.md#compatibili
 | `FA_AC_BLEND` | `2` | Limit collector arm scratch arrays to the rows the native selector can use. |
 | `FA_AC_NURBS` | `1` | Evaluate quadratic collector arm points and tangents together. |
 
+### Additional preset features
+
+All switches below accept `0` to disable the feature. Setting `FA_ALL_OPT=0` clears the switch defaults. Thresholds and masks retain their defaults.
+
+| Variable | Default | Behavior |
+|---|---|---|
+| `FA_CB_PREP` | `1` | Build the dispatch list in native order using a bitmap. Requires `FA_CB_SKIP=3`. Mode `2` compares with the sorted merge. |
+| `FA_EN_LAZY` | `3` | Reuse demand for full, fully powered beacon groups on one network. Mode `2` rechecks buffer contents and the demand sum. |
+| `FA_EN_LAZY_MIN` | `64` | Minimum group size in sources, clamped to 4–4096. |
+| `FA_EOL_PRED` | `1` | Predict lab and thruster prefetch addresses from the previous traversal. Requires `FA_EOL_OPT=2`. Mode `2` counts prediction hits. |
+| `FA_EOL_PRED_MASK` | `0` | Both loops by default. Select labs with `0x8` or thrusters with `0x1000`. Labs must also be selected by `FA_EOL_MASK`. |
+| `FA_INS_STACKS` | `1` | Skip empty and repeated stacks in inserter searches. Mode `2` checks the scalar result. |
+| `FA_CRAFT_FLOW` | `1` | Cache validated indices for production statistics. Mode `2` checks native lookups. |
+| `FA_CRAFT_ITEMS` | `1` | Shorten ingredient and output inventory checks. Mode `2` checks native results. |
+| `FA_CRAFT_STEP` | `1` | Specialize fully powered electric ticks within a recipe. The game still handles starts and completions. Mode `2` checks predicted values. |
+| `FA_ORBIT_SLOTS` | `1` | Reuse identical slot queries within one orbital logistics update. Mode `2` checks native counts. |
+| `FA_HUB_COUNTS` | `1` | Combine requester totals with trash slots, preserving keys when a total can wrap. Mode `2` checks native counts. |
+| `FA_AC_SPAWN` | `1` | Filter collectors in native order using cached positions and ranges. Mode `2` verifies candidates. |
+| `FA_RADAR_QUEUE` | `1` | Reuse a queue of sector candidates in fully charted areas. Mode `2` checks against the column scan. Selects `FA_RADAR_SCAN=4` when unset. Other explicit scan modes disable the queue. |
+| `FA_TL_SCHEDULE` | `1` | Promote costly groups from the tail of the transport queue and preserve output order. Mode `2` plans without reordering work. |
+| `FA_TL_SCHED_WIN` | `256` | Look at up to this many trailing groups (1–256). |
+| `FA_TL_SCHED_THRESH` | `64` | Promotion threshold (1–65536). |
+| `FA_PACK_21` | `3` | Bit 0 adds exact 464- and 624-byte classes. Bit 1 uses a 320-byte stride at selected 256-byte allocation sites on supported executables. |
+| `FA_REPACK` | `2` | Repack eligible inline inventory buffers on the first entity-list update. Mode `1` groups by list and size class. Mode `2` separates inventory fields as well. |
+
 ### Self-determinism and relaxed optimizations
 
 Standard `version.dll` preserves **vanilla-exact determinism**: every tick produces the same simulation checksum as unmodded Factorio.
@@ -97,7 +122,7 @@ For `FA_EOL_WIN`, `FA_CHART_BATCH`, `FA_AC_BLEND` and `FA_AC_NURBS`, Windows sup
 
 The control behavior lookaheads are nonnegative and clamped to `D1 >= D2 >= D3`. Batches of length `D1` or less skip the pipeline.
 
-The [energy options](INTERNALS.md#electric-networks) share AVX2 demand hooks. Sparse mode selects its own implementation. A parallel window can use the demand hooks even with `FA_EN_OPT=0`. To disable all energy changes and keep the other defaults, set `FA_EN_OPT=0`, `FA_EN_SPARSE=0` and `FA_EN_WINDOW=0` together.
+The [energy options](INTERNALS.md#electric-networks) share AVX2 demand hooks. Sparse mode selects its own implementation. A parallel window can use the demand hooks even with `FA_EN_OPT=0`. To disable all energy changes and keep the other defaults, set `FA_EN_OPT=0`, `FA_EN_SPARSE=0`, `FA_EN_WINDOW=0` and `FA_EN_LAZY=0` together.
 
 ### Process detection
 
@@ -110,6 +135,6 @@ The proxy normally skips allocator initialization and import hooks in other prog
 ## Differences from the Linux version
 
 - The [Linux 2.1.28 branch](https://github.com/rsttls/factorio_alloc/tree/2.1.28) requires an explicit `FA_ALL_OPT=1`. Windows selects it automatically for Factorio.
-- Both presets select control behavior prefetching by CPU vendor. Windows offers `FA_RELAXED=1` (`FA_CB_SKIP=1`, `FA_EOL_SORT=7`) via environment variable or the prebuilt `version_relaxed.dll`. Linux-only relaxed/experimental features such as `FA_EN_LAZY` are not ported on this branch.
+- Both presets select control behavior prefetching by CPU vendor. Windows offers `FA_RELAXED=1` (`FA_CB_SKIP=1`, `FA_EOL_SORT=7`) via environment variable or the prebuilt `version_relaxed.dll`. Windows includes steady beacons and their verification mode. Linux’s experimental energy prefunding mode (`FA_EN_LAZY=1`) is excluded.
 - Windows uses a DLL proxy and PE exception data. The Linux options `FA_HUGE_TEXT` and `FA_INHERIT` do not apply.
 - Windows uses `FA_TRIM` to return idle pages automatically. The Linux game calls `malloc_trim`.

@@ -2,7 +2,7 @@
 
 > **Use this branch only with Factorio 2.1.28 on x86-64 Windows.** For other versions, use [main](https://github.com/rsttls/factorio_alloc_windows/tree/main).
 >
-> **`FA_ALL_OPT=1` is the Windows default.** Install `version.dll` next to `factorio.exe` and launch normally. This branch shares the core allocator with `main` and adds optimizations for circuits, electric networks, entity updates, radar, charts and asteroid collectors. Set `FA_ALL_OPT=0` for the allocator alone, with individual feature overrides unset.
+> **`FA_ALL_OPT=1` is the Windows default.** Install `version.dll` next to `factorio.exe` and launch normally. This branch shares the core allocator with `main` and adds optimizations for circuits, electric networks, entity updates, crafting, radar, charts, logistics and asteroid collectors. Set `FA_ALL_OPT=0` for the allocator alone, with individual feature overrides unset.
 
 A custom memory allocator and performance optimization library for Factorio, designed to improve UPS (updates per second) without changing the game executable on disk, your saves or your mods.
 
@@ -128,8 +128,14 @@ The Windows preset requests these settings at startup.
 - `FA_RADAR_OPT=1` and `FA_RADAR_SCAN=4` use BMI2 for chart lookups and search radar sectors by column.
 - `FA_CHART_BATCH=1` handles pending chart requests and removes consecutive clean entries with BMI2.
 - `FA_AC_BLEND=2` and `FA_AC_NURBS=1` reduce the work needed to move asteroid collector arms.
+- `FA_CB_PREP=1` prepares quiet circuit updates with a bitmap. `FA_EN_LAZY=3` reuses demand for steady, fully powered beacons.
+- `FA_EOL_PRED=1` prefetches labs and adds a ninth loop for thrusters. `FA_INS_STACKS=1` skips empty and repeated stacks during inserter searches.
+- `FA_CRAFT_FLOW=1`, `FA_CRAFT_ITEMS=1` and `FA_CRAFT_STEP=1` speed up production statistics, ingredient and product checks, and mid-recipe updates.
+- `FA_RADAR_QUEUE=1` caches sector candidates in fully charted areas. `FA_AC_SPAWN=1` filters asteroid collectors by range.
+- `FA_ORBIT_SLOTS=1` reuses orbital slot counts. `FA_HUB_COUNTS=1` uses maintained hub totals. `FA_TL_SCHEDULE=1` schedules expensive transport groups earlier.
+- `FA_PACK_21=3` adjusts allocation strides. `FA_REPACK=2` groups eligible inventory buffers by field and size class.
 
-The five new modes require the exact supported 2.1.28 Win64 executable layout (both Standalone and Steam). Check `FA_STATS=1` or `%TEMP%\falloc\latest.log` for `cbsk`, `eolw`, `chart`, `acb` and `acn`. The standard `version.dll` excludes relaxed modes; use `version_relaxed.dll` (renamed to `version.dll`) or `FA_RELAXED=1` to enable `FA_CB_SKIP=1` and `FA_EOL_SORT=7`.
+The new layout-dependent paths require the 2.1.28 Win64 standalone or Steam executable. Use `FA_STATS=2` to see [activation and work counters](docs/TROUBLESHOOTING.md#compatibility-and-diagnostics). The standard `version.dll` excludes relaxed modes; use `version_relaxed.dll` (renamed to `version.dll`) or `FA_RELAXED=1` to enable `FA_CB_SKIP=1` and `FA_EOL_SORT=7`.
 
 Individual variables override either value of `FA_ALL_OPT`. For example, `FA_RADAR_SCAN=0` keeps chart lookup optimization and leaves sector selection to Factorio.
 
