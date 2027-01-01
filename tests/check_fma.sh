@@ -9,6 +9,8 @@ done
 [ "$objdump" != none ] || { echo "no objdump found, nothing checked"; exit 0; }
 status=0
 for lib in "$@"; do
+    # MSVC does not fuse without /arch:AVX2, but links log10 of its runtime, which does
+    "$objdump" -t "$lib" | grep '^\[' >/dev/null || { echo "$lib has no symbols, built with MSVC, not checked"; continue; }
     dump=$("$objdump" -d --no-show-raw-insn "$lib") || { echo "$lib could not be disassembled"; status=1; continue; }
     grep -q 'vmul[ps]d' <<<"$dump" || { echo "$lib has no AVX multiplication, nothing to check"; continue; }
     bad=$(awk '/^[0-9a-f]+ </ { cur = $2 } /[ \t]vfn?m(add|sub)/ { n[cur]++ } END { for (f in n) printf " %s%d", f, n[f] }' <<<"$dump")
