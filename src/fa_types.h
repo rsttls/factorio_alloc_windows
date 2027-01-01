@@ -510,6 +510,8 @@ static int               cfg_cb_d3        = 4;
 #define FA_DEFAULT_RELAXED 0
 #endif
 
+static int cfg_repack, repack_active;
+static uint64_t repack_moved, repack_bytes;
 static int               cfg_pack_21;
 static uint32_t          refused_promotions;
 static int               cfg_all_opt      = 0;
