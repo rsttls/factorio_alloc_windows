@@ -132,6 +132,7 @@
 #include "src/fa_hub_counts.c"
 #include "src/fa_craft_step.c"
 #include "src/fa_ins_stacks.c"
+#include "src/fa_tl_schedule.c"
 #include "src/fa_alloc.c"
 #include "src/fa_repack.c"
 #include "src/fa_hooks.c"

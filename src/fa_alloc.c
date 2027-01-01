@@ -148,6 +148,12 @@ static void ensure_init(void) {
         if (cfg_ins_stacks < 0 || cfg_ins_stacks > 2) cfg_ins_stacks = 0;
         cfg_repack = target_proc ? env_flag("FA_REPACK", cfg_all_opt ? 2 : 0) : 0;
         if (cfg_repack < 0 || cfg_repack > 2) cfg_repack = 0;
+        int window = env_flag("FA_TL_SCHED_WIN", 256);
+        int threshold = env_flag("FA_TL_SCHED_THRESH", 64);
+        tl_window = window < 1 ? 1 : window > 256 ? 256 : window;
+        tl_threshold = threshold < 1 ? 1 : threshold > 65536 ? 65536 : threshold;
+        cfg_tl_schedule = target_proc ? env_flag("FA_TL_SCHEDULE", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_tl_schedule < 0 || cfg_tl_schedule > 2) cfg_tl_schedule = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -613,6 +619,11 @@ static void on_exit_stats(int is_process_exit) {
         if (cfg_repack) {
             n = snprintf(buf, sizeof(buf), "[FA REPACK] mode=%d on=%d moved=%llu bytes=%llu\n",
                          cfg_repack, repack_active, repack_moved, repack_bytes);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
+        if (cfg_tl_schedule) {
+            n = snprintf(buf, sizeof(buf), "[FA TL_SCHEDULE] mode=%d on=%d passes=%llu plans=%llu promoted=%llu\n",
+                         cfg_tl_schedule, tl_schedule_active, tl_passes, tl_plans, tl_promoted);
             fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
