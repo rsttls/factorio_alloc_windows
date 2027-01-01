@@ -1058,6 +1058,13 @@ static uint32_t test_orbit_native(const uint8_t *point, const uintptr_t *items) 
     return *(uint32_t *)items[0];
 }
 
+static uint32_t test_orbit_clobber(const uint8_t *point, const uintptr_t *items) {
+    volatile double x = *(const double *)items;
+    (void)point;
+    x = x + 1;
+    return (uint32_t)x;
+}
+
 static int test_orbit_slots(void) {
     uint8_t point[0x1d0] = {0};
     uint64_t data[8] = { 7 };
@@ -1081,6 +1088,22 @@ static int test_orbit_slots(void) {
     orbit_leave();
     cfg_orbit_slots = mode;
     orbit_native = saved;
+
+    // The entry keeps xmm0: mov rax, 1.5; movq xmm0, rax; mov rax, entry; jmp rax
+    uint8_t *page = fa_alloc_exec_page(0, 4096);
+    OPT_CHECK(page);
+    double value = 1.5, slots = 7;
+    uintptr_t entry = (uintptr_t)page + 64;
+    memcpy(page, "\x48\xb8", 2);
+    memcpy(page + 2, &value, 8);
+    memcpy(page + 10, "\x66\x48\x0f\x6e\xc0\x48\xb8", 7);
+    memcpy(page + 17, &entry, 8);
+    memcpy(page + 25, "\xff\xe0", 2);
+    OPT_CHECK(orbit_entry_code((uintptr_t)test_orbit_clobber, page + 64) <= 40 && fa_seal_code(page, 4096));
+    memcpy(items, &slots, 8);
+    OPT_CHECK(((double (*)(const uint8_t *, const uintptr_t *))(uintptr_t)page)(point, items) == 1.5);
+    OPT_CHECK(((OrbitCount)entry)(point, items) == 8);
+    VirtualFree(page, 0, MEM_RELEASE);
     return 0;
 }
 

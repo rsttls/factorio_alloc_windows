@@ -99,17 +99,29 @@ static void orbit_update(void *manager) {
     orbit_leave();
 }
 
+// The game is linked with LTCG, so a caller may rely on a register which the function
+// it calls does not touch. LogisticButton::addOrbitalRequestInfo keeps a zero in XMM0
+static size_t orbit_entry_code(uintptr_t count, uint8_t code[40]) {
+    memcpy(code, "\x48\x83\xec\x38\x0f\x29\x44\x24\x20\x48\xb8", 11); // sub rsp, 56; movaps [rsp+32], xmm0; mov rax, count
+    memcpy(code + 11, &count, 8);
+    memcpy(code + 19, "\xff\xd0\x0f\x28\x44\x24\x20\x48\x83\xc4\x38\xc3", 12); // call rax; movaps xmm0, [rsp+32]; add rsp, 56; ret
+    return 31;
+}
+
 static int orbit_install(void) {
     int steam = fa_2128 == FA_2128_STEAM;
     uintptr_t update = exe_base + (steam ? 0xfe14f0 : 0xfe7630);
     uintptr_t count = exe_base + (steam ? 0x10055c0 : 0x100b700);
     orbit_update_native = (void (*)(void *))fa_build_trampoline(update, 0x366);
     orbit_native = (OrbitCount)fa_build_trampoline(count, 0x322);
+    uint8_t *entry = fa_alloc_exec_page(count, 4096);
     FaPatch patches[] = {
         fa_jump_patch(update, (uintptr_t)orbit_update),
-        fa_jump_patch(count, (uintptr_t)orbit_count)
+        fa_jump_patch(count, (uintptr_t)entry)
     };
-    if (orbit_update_native && orbit_native && fa_apply_patches(patches, 2)) return 1;
+    if (entry) orbit_entry_code((uintptr_t)orbit_count, entry);
+    if (orbit_update_native && orbit_native && entry && fa_seal_code(entry, 4096) && fa_apply_patches(patches, 2)) return 1;
+    if (entry) VirtualFree(entry, 0, MEM_RELEASE);
     if (orbit_update_native) VirtualFree((void *)(uintptr_t)orbit_update_native, 0, MEM_RELEASE);
     if (orbit_native) VirtualFree((void *)(uintptr_t)orbit_native, 0, MEM_RELEASE);
     return 0;
