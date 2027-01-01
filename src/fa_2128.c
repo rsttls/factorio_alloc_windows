@@ -10,6 +10,17 @@ enum {
 
 static int fa_2128;
 
+static const uint8_t *fa_item_index(void) {
+    // PrototypeList<ItemPrototype>::indexToPrototype
+    return (const uint8_t *)(exe_base + (fa_2128 == FA_2128_STEAM ? 0x2a439a0 : 0x2a4b8e0));
+}
+
+FA_INLINE uint16_t fa_read_u16(const uint8_t *p) {
+    uint16_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
 static int fa_match_2128(void) {
     static const struct {
         int      id;

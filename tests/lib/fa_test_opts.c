@@ -1009,8 +1009,35 @@ static int test_orbit_slots(void) {
     return 0;
 }
 
+static int test_craft_items(void) {
+    uint8_t rec[0x398] = {0}, inv[32] = {0}, stack[24] = {0}, in[0x48] = {0};
+    uint8_t machine[0x188] = {0}, out[0x78] = {0}, quality[2] = {0};
+    *(void **)(rec + 0x1e8) = in;
+    *(void **)(rec + 0x1f0) = in + sizeof(in);
+    *(void **)(inv + 8) = stack;
+    inv[16] = rec[0x390] = 1;
+    in[8] = stack[4] = 9;
+    in[0x18] = 4;
+    OPT_CHECK(ci_take(inv, NULL, rec, 0) == CI_MISSING);
+    stack[0] = 4;
+    OPT_CHECK(ci_take(inv, NULL, rec, 0) == CI_OK);
+    OPT_CHECK(ci_take(inv, NULL, rec, 1) == CI_MISSING);
+    in[0x40] = 1;
+    OPT_CHECK(ci_take(inv, NULL, rec, 1) == CI_NATIVE);
+    *(void **)(rec + 0x230) = out;
+    *(void **)(rec + 0x238) = out + sizeof(out);
+    *(void **)(machine + 0x178) = stack;
+    machine[0x180] = rec[0x388] = 1;
+    out[0x50] = 1;
+    OPT_CHECK(ci_give(machine, rec, quality) == CI_NATIVE);
+    stack[4] = 0;
+    OPT_CHECK(ci_give(machine, rec, quality) == CI_OK);
+    return 0;
+}
+
 FA_EXPORT int __cdecl fa_test_opts(void) {
     int err = test_patches();
+    if (!err) err = test_craft_items();
     if (!err) err = test_orbit_slots();
     if (!err) err = test_craft_flow();
     if (!err) err = test_priority_table();

@@ -130,6 +130,8 @@ static void ensure_init(void) {
         if (cfg_craft_flow < 0 || cfg_craft_flow > 2) cfg_craft_flow = 0;
         cfg_orbit_slots = target_proc ? env_flag("FA_ORBIT_SLOTS", cfg_all_opt ? 1 : 0) : 0;
         if (cfg_orbit_slots < 0 || cfg_orbit_slots > 2) cfg_orbit_slots = 0;
+        cfg_craft_items = target_proc ? env_flag("FA_CRAFT_ITEMS", cfg_all_opt ? 1 : 0) : 0;
+        if (cfg_craft_items < 0 || cfg_craft_items > 2) cfg_craft_items = 0;
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
         cfg_stats_log    = target_proc ? env_flag("FA_STATS_LOG", preset_default) : 0;
 
@@ -554,6 +556,13 @@ static void on_exit_stats(int is_process_exit) {
             n = snprintf(buf, sizeof(buf), "[FA ORBIT_SLOTS] mode=%d on=%d updates=%u hits=%u misses=%u bypass=%u checks=%u mism=%u\n",
                          cfg_orbit_slots, orbit_active, orbit_stats.updates, orbit_stats.hits,
                          orbit_stats.misses, orbit_stats.bypass, orbit_stats.checks, orbit_stats.mismatch);
+            fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
+        }
+        if (cfg_craft_items) {
+            n = snprintf(buf, sizeof(buf), "[FA CRAFT_ITEMS] mode=%d on=%d take=%u give=%u missing=%u full=%u fallback=%u checks=%u mism=%u\n",
+                         cfg_craft_items, craft_items_active, citems_stats.take, citems_stats.give,
+                         citems_stats.missing, citems_stats.full, citems_stats.fallback,
+                         citems_stats.checks, citems_stats.mism);
             fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         }
         fa_en_sparse_format_stats(buf, sizeof(buf));
