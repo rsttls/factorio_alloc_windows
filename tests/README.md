@@ -11,7 +11,7 @@ cd tests
 make test            # build everything and run all tests but the randomized runs
 make quick           # the same with the quick suite
 ./run.sh full        # quick suite plus long randomized runs
-./run.sh matrix      # quick tests across 23 combinations of FA_* flags
+./run.sh matrix      # quick tests across 26 combinations of FA_* flags
 ./run.sh all         # everything above
 ./run.sh all_features # all without random_* and the other long runs, as make test
 ```

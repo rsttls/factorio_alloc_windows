@@ -70,6 +70,7 @@ section() {
 }
 
 # run NAME TIMEOUT LIB [VAR=value...] -- test [argument...]
+# With LIB "none" a shell command takes the place of the test
 run() {
     if [ "$MODE" = all_features ] && [[ $1 == *random_* ]]; then skip=$((skip + 1)); return; fi
     local name=$1 limit=$2 lib=$3
@@ -80,7 +81,7 @@ run() {
         shift
     done
     shift
-    set -- "${start[@]}" "$B/$1.exe" "${@:2}"
+    [ "$lib" = none ] || set -- "${start[@]}" "$B/$1.exe" "${@:2}"
     local log="$LOG/$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.=' '_').log"
     local result="$log.result"
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
@@ -97,7 +98,23 @@ run() {
 
 T=FA_FORCE_INIT=1
 
+# A test which nobody runs finds nothing
+all_cases_listed() {
+    local f name missing=0
+    for f in cases/*.c; do
+        name=$(basename "$f" .c)
+        grep -qE -- "-- $name( |\$)" run.sh && continue
+        echo "cases/$name.c is not in run.sh"
+        missing=1
+    done
+    return $missing
+}
+export -f all_cases_listed
+
 suite_quick() {
+    section "== every test case is part of a suite"
+    run "all cases are listed" 30 none -- bash -c all_cases_listed
+
     section "== test build, target process"
     run "api"                                 300 fa_test.dll $T -- api
     run "invalid_free"                        300 fa_test.dll $T -- invalid_free
@@ -124,6 +141,17 @@ suite_quick() {
     run "detours_cb"                          300 fa_test.dll $T -- detours_cb
     run "optimization regressions"            300 fa_test.dll $T -- opts
     run "process_exit"                        60 fa_test.dll $T -- process_exit
+
+    section "== allocator with the preset, target process"
+    local P="$T FA_ALL_OPT=1"
+    run "preset api"                          300 fa_test.dll $P -- api
+    run "preset invalid_free"                 300 fa_test.dll $P -- invalid_free
+    run "preset random_single seed 11"        600 fa_test.dll $P -- random_single 11 200000
+    run "preset random_threads seed 11"       600 fa_test.dll $P -- random_threads 11 3 6 20000
+    run "preset thread_churn"                 600 fa_test.dll $P -- thread_churn 3600
+    run "preset process_exit"                 60 fa_test.dll $P FA_STATS=2 -- process_exit
+    run "preset size_classes"                 300 fa_test.dll $P -- size_classes \
+        448=448 449=464 464=464 465=576 577=624 624=624 625=704
 
     section "== release builds without test hooks"
     for lib in fa_release.dll version.dll version_relaxed.dll; do
@@ -191,6 +219,9 @@ MATRIX=(
     "FA_SYM=0"
     "FA_SYM=0 FA_PC_SHIFT=0"
     "FA_SYM=0 FA_PC_SHIFT=16"
+    "FA_PACK_21=1"
+    "FA_PACK_21=2"
+    "FA_PACK_21=3 FA_PROMOTE=2"
     "FA_UNWRAP=0"
     "FA_STATS=1"
     "FA_NEXT_FIT=0"
