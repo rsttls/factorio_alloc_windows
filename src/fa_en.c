@@ -672,7 +672,7 @@ typedef struct {
 } EnWinHelperArg;
 
 static EnWinPool      *en_win_pool;
-static volatile int32_t en_win_owned;
+static void *volatile en_upd_running;
 static uint64_t par_stat_checked, par_stat_mismatch;
 static EnWinHelperArg  en_win_helper_args[EN_WIN_MAX_HELPERS];
 
@@ -1249,22 +1249,25 @@ static int fa_esg_gd_window_try_cur(void *g_ptr, int zero_skip, double *out_sum)
 // Sparse getDemand / useDemand / ENM::update wrapper
 // ============================================================================
 static void __cdecl fa_enm_update_wrap(void *mgr, uint32_t tick) {
-    if (!tls_en_sp_ctx && en_window_par_active &&
-        fa_simd_atomic_load_u8_relaxed((volatile uint8_t *)mgr + fa_en.mgr_busy_off) != 0) {
-        en_orig_enm_upd(mgr, tick);
+    // Factorio dispatches the same manager to several workers. Claim the
+    // update before touching TLS or the shared helper pool, so the worker
+    // that sets the game's busy flag also owns the replay logs.
+    void *running = InterlockedCompareExchangePointer(&en_upd_running, mgr, NULL);
+    if (running) {
+        if (running != mgr) en_orig_enm_upd(mgr, tick);
         return;
     }
     EnSparseCtx *ctx = en_sp_get_ctx();
-    if (!ctx) {
+    if (!ctx || (fa_en.win_valid &&
+                 fa_simd_atomic_load_u8_relaxed((uint8_t *)mgr + fa_en.mgr_busy_off))) {
         en_orig_enm_upd(mgr, tick);
+        InterlockedExchangePointer(&en_upd_running, NULL);
         return;
     }
     ctx->depth++;
     if (ctx->depth == 1) {
         en_sp_reset_table(ctx);
-        int own = en_window_par_active && !fa_simd_atomic_load_u8_relaxed((uint8_t *)mgr + fa_en.mgr_busy_off)
-                  && fa_atomic_cas_i32(&en_win_owned, 0, 1);
-        ctx->win_cur_mgr    = own ? mgr : NULL;
+        ctx->win_cur_mgr    = en_window_par_active ? mgr : NULL;
         ctx->win_next_net   = NULL;
         ctx->win_cur_sub    = NULL;
         ctx->win_cur_gp     = NULL;
@@ -1278,7 +1281,6 @@ static void __cdecl fa_enm_update_wrap(void *mgr, uint32_t tick) {
         if (ctx->win_cur_mgr) {
             if (cfg_en_window == 2 && ctx->win_skip_pos < ctx->win_skip_cnt) par_stat_mismatch++;
             if (en_win_pool) fa_atomic_store_i32(&en_win_pool->phase_active, 0);
-            fa_atomic_store_i32(&en_win_owned, 0);
         }
         ctx->win_cur_mgr    = NULL;
         ctx->win_active_cnt = 0U;
@@ -1289,6 +1291,7 @@ static void __cdecl fa_enm_update_wrap(void *mgr, uint32_t tick) {
         en_sp_reset_table(ctx);
     }
     ctx->depth--;
+    InterlockedExchangePointer(&en_upd_running, NULL);
 }
 
 FA_AVX2_INLINE
