@@ -12,7 +12,7 @@
 //   0 = off
 //   1 = relaxed two-segment (always_items + woken_items, zero merge copy)
 //   2 = diagnostic + full-object shadow exactness verifier (runs full vanilla)
-//   3 = vanilla-exact merge (sorts woken_orig_idx and merges with always)
+//   3 = original dispatch order via bitmap or sorted merge
 // ============================================================================
 
 #define CB_SKIP_MIN_COUNT   64U
@@ -338,7 +338,9 @@ static const FaMarkSite cb_edit_sites[] = {
     {0x028ac80, 0x0285700,  5, 0}, // FurnaceControlBehavior::applyBlueprintParameters
     {0x028b5b0, 0x0286030,  5, 0}, // GenericOnOffControlBehavior::load
     {0x028b7c0, 0x0286240,  5, 0}, // GenericOnOffControlBehavior::setup
-    {0x028bd20, 0x02867a0,  7, 0}, // GenericOnOffControlBehavior::setOnOffState
+    // setOnOffState also runs on unchanged outputs. Mark only its store,
+    // after the native equality branch (mov [rcx + 0x201], dl).
+    {0x028bd3b, 0x02867bb,  6, 0}, // GenericOnOffControlBehavior::setOnOffState
     {0x028be00, 0x0286880,  6, 0}, // GenericOnOffControlBehavior::onDestroy
     {0x028be80, 0x0286900,  6, 0}, // GenericOnOffControlBehavior::setCircuitCondition
     {0x028c020, 0x0286aa0, 11, 3}, // GenericOnOffControlBehavior::setCircuitModeOfOperation
