@@ -685,6 +685,8 @@ static int test_eol_sort(void) {
     static uint8_t tgts[8][64];
     int perm[N];
     FaEolNode sent;
+    uint8_t surface[0xe0] = {0}, map[0x1b8] = {0};
+    *(void **)(surface + 0xd0) = map;
     int saved_mode = cfg_eol_sort;
     int saved_period = cfg_eol_sort_period;
     int saved_active = eol_sort_active;
@@ -697,6 +699,7 @@ static int test_eol_sort(void) {
         seed = 1664525U * seed + 1013904223U;
         int32_t py = (int32_t)((seed % 200000U) - 100000U);
         uint64_t un = (uint64_t)(i + 1) * 3U + (seed & 1U);
+        *(void **)(ents[i] + 0x70) = surface;
         memcpy(ents[i] + 0x50U, &px, 4);
         memcpy(ents[i] + 0x54U, &py, 4);
         memcpy(ents[i] + 0xa0U, &un, 8);
@@ -710,15 +713,13 @@ static int test_eol_sort(void) {
     fa_eol_pos.unit_num_off  = 0xa0U;
     fa_eol_pos.valid         = 1U;
     fa_eol_pos.ins_tgt_valid = 1U;
-    cfg_eol_sort_period      = 64;
+    cfg_eol_sort_period      = 1;
 
     // Test modes 7, 8, 9 (address-independent), plus 1, 2, 3, 4, 5, 6
     static const int modes[] = { 7, 8, 9, 1, 2, 3, 4, 5, 6 };
     for (unsigned mi = 0; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
         int m = modes[mi];
         cfg_eol_sort = m;
-        memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-        eol_sort_next_id = 0;
         uint64_t s_before = sort_stat_sorts;
         test_eol_link(&sent, ents, N, 0xb8U, perm);
         eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
@@ -728,8 +729,6 @@ static int test_eol_sort(void) {
 
     // Mode 7 skips Projectile (node_off 0x88) & Radar (0xb8), sorts Asteroid using pos_tie
     cfg_eol_sort = 7;
-    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-    eol_sort_next_id = 0;
     uint64_t s_before = sort_stat_sorts;
     test_eol_link(&sent, ents, N, 0x88U, perm);
     eol_sort_maybe(&sent, EOL_IDX_PROJECTILE, 0x88U);
@@ -743,8 +742,6 @@ static int test_eol_sort(void) {
 
     // Mode 1 skips non-Inserter
     cfg_eol_sort = 1;
-    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-    eol_sort_next_id = 0;
     s_before = sort_stat_sorts;
     test_eol_link(&sent, ents, N, 0xb8U, perm);
     eol_sort_maybe(&sent, EOL_IDX_ASSEMBLER, 0xb8U);
@@ -763,8 +760,6 @@ static int test_eol_sort(void) {
     OPT_CHECK(sort_stat_skips == sk_before + 1U);
 
     test_eol_link(&sent, ents, N, 0xb8U, perm);
-    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-    eol_sort_next_id = 0;
     s_before = sort_stat_sorts;
     fa_eol_pos.valid = 0U;
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
@@ -776,23 +771,20 @@ static int test_eol_sort(void) {
     OPT_CHECK(eol_sort_list_impl(&sent, EOL_IDX_INSERTER, 0xb8U, 7) == -1);
     OPT_CHECK(sort_stat_aborts == ab_before + 1U);
 
-    // Reload reset: pending flag clears slots/next_id and forces immediate tick-0 sort
+    // Replaying the same game tick must make the same scheduling decision.
+    cfg_eol_sort_period = 64;
     cfg_eol_sort = 7;
-    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-    eol_sort_next_id = 0;
-    fa_atomic_store_i32(&eol_sort_reset_pending, 0);
     test_eol_link(&sent, ents, N, 0xb8U, perm);
     s_before = sort_stat_sorts;
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
     OPT_CHECK(sort_stat_sorts == s_before + 1U);
     test_eol_link(&sent, ents, N, 0xb8U, perm);
+    map[0x1a8] = 1;
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
     OPT_CHECK(sort_stat_sorts == s_before + 1U); // skipped by period
-    fa_atomic_store_i32(&eol_sort_reset_pending, 1);
+    map[0x1a8] = 0;
     eol_sort_maybe(&sent, EOL_IDX_INSERTER, 0xb8U);
-    OPT_CHECK(fa_atomic_load_i32(&eol_sort_reset_pending) == 0);
     OPT_CHECK(sort_stat_sorts == s_before + 2U);
-    OPT_CHECK(eol_sort_next_id == 1U);
     OPT_CHECK(test_eol_verify_order(&sent, N, EOL_IDX_INSERTER, 0xb8U, 7, (uintptr_t)pool_base));
 
     // Stats formatter sanity
@@ -802,9 +794,6 @@ static int test_eol_sort(void) {
     OPT_CHECK(strstr(sbuf, "[FA EOL SORT]") != NULL && strstr(sbuf, "inv=") != NULL);
 
     // Restore globals
-    memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-    eol_sort_next_id = 0;
-    fa_atomic_store_i32(&eol_sort_reset_pending, 0);
     cfg_eol_sort = saved_mode;
     cfg_eol_sort_period = saved_period;
     eol_sort_active = saved_active;

@@ -19,8 +19,6 @@
 #define FA_CB_SKIP_MAX_DIAG 64U
 #define FA_CB_SKIP_SLOT_SZ      80U
 #define FA_CB_SKIP_STUB_SZ      16384U
-#define FA_CB_SKIP_CBM_LOAD_RVA 0x026ad60U
-#define FA_CB_SKIP_CBM_LOAD_LEN 0x030fU
 
 enum {
     CB_KIND_INS = 0,
@@ -1456,7 +1454,6 @@ static void install_cb_skip_detours(void) {
 
     FaPatch patches[256];
     uint8_t is_req[256];
-    uint8_t is_cbm_load[256];
     uint32_t seen_rva[256];
     uint32_t n_seen = 0;
     uint32_t n_patch = 0;
@@ -1488,10 +1485,7 @@ static void install_cb_skip_detours(void) {
         int use_rel5 = (rel5 >= INT32_MIN && rel5 <= INT32_MAX);
         size_t need = use_rel5 ? 5U : 14U;
 
-        uint64_t extra = (sp->rva == FA_CB_SKIP_CBM_LOAD_RVA)
-            ? (uint64_t)(uintptr_t)&eol_sort_reset_pending
-            : 0ULL;
-        if (!cb_skip_emit_inval_stub(addr, sp->len, slot, FA_CB_SKIP_SLOT_SZ, dirty_addr, extra, need)) {
+        if (!cb_skip_emit_inval_stub(addr, sp->len, slot, FA_CB_SKIP_SLOT_SZ, dirty_addr, 0, need)) {
             if (sp->required) {
                 fa_cb_skip.fail_step = (int)(10 + i);
                 VirtualFree(stub_page, 0, MEM_RELEASE);
@@ -1514,7 +1508,6 @@ static void install_cb_skip_detours(void) {
             p = fa_jump_patch(addr, (uintptr_t)slot);
         }
         is_req[n_patch]      = sp->required;
-        is_cbm_load[n_patch] = (extra != 0ULL) ? 1U : 0U;
         patches[n_patch]     = p;
         n_patch++;
     }
@@ -1535,7 +1528,6 @@ static void install_cb_skip_detours(void) {
             fa_cb_skip.inval_failed++;
             continue;
         }
-        if (is_cbm_load[i]) cbm_load_reset_hooked = 1;
         installed++;
     }
     fa_cb_skip.inval_installed = installed;

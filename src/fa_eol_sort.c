@@ -29,19 +29,10 @@ typedef struct {
     FaEolNode *node;
 } FaEolSortItem;
 
-typedef struct {
-    void    *sent;
-    uint32_t calls;
-    uint32_t slot_id;
-} FaEolSortSlot;
-
-#define EOL_SORT_MAX_SLOTS   512U
 #define EOL_SORT_INIT_CAP    65536U
 #define EOL_SORT_MAX_NODES   (1U << 20)
 #define EOL_SORT_MIN_NODES   64U
 
-static FaEolSortSlot  eol_sort_slots[EOL_SORT_MAX_SLOTS];
-static uint32_t       eol_sort_next_id = 0;
 static FaEolSortItem *eol_sort_buf_a   = NULL;
 static FaEolSortItem *eol_sort_buf_b   = NULL;
 static size_t         eol_sort_cap     = 0;
@@ -271,25 +262,6 @@ static int eol_sort_list_impl(void *sent_v, int eol_idx, uint32_t node_off, int 
     return 1;
 }
 
-static FaEolSortSlot *eol_sort_find_slot(void *sent) {
-    uint64_t h = (uint64_t)(uintptr_t)sent;
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    uint32_t idx = (uint32_t)h & (EOL_SORT_MAX_SLOTS - 1U);
-    for (uint32_t step = 0; step < EOL_SORT_MAX_SLOTS; step++) {
-        FaEolSortSlot *sl = &eol_sort_slots[(idx + step) & (EOL_SORT_MAX_SLOTS - 1U)];
-        if (sl->sent == sent) return sl;
-        if (!sl->sent) {
-            sl->sent    = sent;
-            sl->calls   = 0;
-            sl->slot_id = eol_sort_next_id++;
-            return sl;
-        }
-    }
-    return NULL;
-}
-
 static void eol_sort_maybe(void *sent, int eol_idx, uint32_t node_off) {
     const int mode = cfg_eol_sort;
     if (mode <= 0 || !sent) return;
@@ -299,19 +271,16 @@ static void eol_sort_maybe(void *sent, int eol_idx, uint32_t node_off) {
     if ((mode == 4 || mode == 5 || (mode >= 7 && mode <= 9)) && !fa_eol_pos.valid) return;
     if (mode == 3 && eol_idx == EOL_IDX_INSERTER && !fa_eol_pos.ins_tgt_valid) return;
     if (FA_UNLIKELY(eol_sort_in_progress)) return;
-    if (FA_UNLIKELY(fa_atomic_load_i32_relaxed(&eol_sort_reset_pending) != 0)) {
-        if (fa_atomic_xchg_i32(&eol_sort_reset_pending, 0) != 0) {
-            memset(eol_sort_slots, 0, sizeof(eol_sort_slots));
-            eol_sort_next_id = 0;
-        }
-    }
-
-    FaEolSortSlot *sl = eol_sort_find_slot(sent);
-    if (!sl) return;
-    uint32_t c = sl->calls++;
-    uint32_t period = (uint32_t)cfg_eol_sort_period;
-    if (period == 0U) period = 64U;
-    if (c != 0U && ((c + sl->slot_id) % period) != 0U) return;
+    const FaEolNode *first = ((FaEolNode *)sent)->next;
+    if (!first || first == sent || !fa_eol_pos.valid) return;
+    const uint8_t *entity = (const uint8_t *)first - node_off;
+    const uint8_t *surface = *(const uint8_t *const *)(entity + 0x70);
+    if (!surface) return;
+    const uint8_t *map = *(const uint8_t *const *)(surface + 0xd0);
+    if (!map) return;
+    // Use the same stagger as the 19-list Linux schedule across reloads.
+    uint64_t phase = 19ULL * fa_read_u32(surface + 0x28) + (unsigned)eol_idx;
+    if ((fa_read_u64(map + 0x1a8) + phase) % (unsigned)cfg_eol_sort_period) return;
 
     eol_sort_in_progress = 1;
     if (mode == 6) {

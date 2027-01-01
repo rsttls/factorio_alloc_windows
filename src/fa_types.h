@@ -461,8 +461,6 @@ static FaEolSyms         fa_eol_syms;
 static FaEolPosInfo      fa_eol_pos;
 static int               eol_opt_count;
 static int               eol_sort_active;
-static FA_ALIGNED(64) volatile int32_t eol_sort_reset_pending;
-static int               cbm_load_reset_hooked;
 
 static FaRadarInfo       fa_radar;
 static int               radar_opt_active;
