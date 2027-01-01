@@ -22,7 +22,7 @@
 //   cached in a 16,384-entry single-word atomic wrap_cache:
 //     * Unwraps MSVC static CRT HeapAlloc <- _malloc_base <- malloc <- operator new
 //       in ~3 ns steady-state with zero hardcoded binary offsets or PDBs
-// - Call-site promotion (up to 8192 arenas), sites of one function share an
+// - Call-site promotion (up to 16384 arenas), sites of one function share an
 //   arena (FA_SYM=1, bounds from .pdata) + 2 KiB TLS lookaside cache
 // - Exact binary min-heap per arena + lowest-bit bitmap compaction +
 //   next-fit within the current slab (FA_NEXT_FIT) +
@@ -109,7 +109,7 @@ FA_INLINE void fa_unlock(volatile int32_t *lk) {
 
 #define MAX_CLASSES       128
 #define MAX_LUT_IDX       2053                         // (32832 + 15) >> 4
-#define MAX_ARENAS        8192
+#define MAX_ARENAS        16384
 #define ALIGNED_ARENAS    9                            // 128 B .. 32 KiB power-of-two slots
 #define PC_TABLE_SIZE     131072                       // Power of 2
 #define FUNC_ARENA_SIZE   32768U                       // Power of 2
@@ -510,6 +510,8 @@ static int               cfg_cb_d3        = 4;
 #define FA_DEFAULT_RELAXED 0
 #endif
 
+static int               cfg_pack_21;
+static uint32_t          refused_promotions;
 static int               cfg_all_opt      = 0;
 static int               cfg_relaxed      = 0;
 static int               cfg_en_opt       = 0;

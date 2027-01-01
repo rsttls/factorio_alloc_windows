@@ -70,6 +70,7 @@ suite_quick() {
     run "thread_churn"                        600 fa_test.dll $T -- thread_churn 3600
     run "size_classes default"                300 fa_test.dll $T -- size_classes \
         5=16 40=48 200=208 512=576 600=704 2120=2240 4640=4672
+    run "size_classes packed"                 300 fa_test.dll $T FA_PACK_21=3 -- size_classes 464=464 592=624 616=624
     run "size_classes FA_A600=0"              300 fa_test.dll $T FA_A600=0 -- size_classes 600=608
     run "size_classes FA_ODD64=0"             300 fa_test.dll $T FA_ODD64=0 -- size_classes 600=640
     run "size_classes no rounding"            300 fa_test.dll $T FA_ALLOW_8B=1 FA_A48=1 FA_TIGHT=1 -- size_classes \

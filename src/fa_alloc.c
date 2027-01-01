@@ -84,6 +84,9 @@ static void ensure_init(void) {
         cfg_sym          = env_flag("FA_SYM",          1);
         cfg_trim         = env_flag("FA_TRIM",         1);
         cfg_all_opt      = target_proc && env_flag("FA_ALL_OPT", env_flag("FA_OPT_ALL", preset_default)) > 0;
+        cfg_pack_21 = target_proc ? env_flag("FA_PACK_21", cfg_all_opt ? 3 : 0) : 0;
+        if (cfg_pack_21 < 0 || cfg_pack_21 > 3) cfg_pack_21 = 0;
+        if (cfg_pack_21 >= 2 && !fa_2128) fa_2128 = fa_match_2128();
         int relaxed_default = (FA_DEFAULT_RELAXED) ? cfg_all_opt : 0;
         cfg_relaxed      = target_proc && env_flag("FA_RELAXED", relaxed_default) > 0;
         cfg_cb_opt       = target_proc ? env_flag("FA_CB_OPT",       cfg_all_opt ? fa_default_cb_mode() : 0) : 0;
@@ -228,8 +231,9 @@ static void ensure_init(void) {
         uint32_t raw_slots[] = {
             16, 32, cfg_a48 ? 64U : 48U, 64, 80, 96, 112, 128,
             144, 160, 176, 192, 208, 224, 240, 256, 288, 304, 320,
-            336, 352, 384, 416, 448, 480, 496,
+            336, 352, 384, 416, 448, (cfg_pack_21 & 1) ? 464U : 448U, 480, 496,
             cfg_color ? 576U : 512U,
+            (cfg_pack_21 & 1) ? 624U : (cfg_color ? 576U : 512U),
             cfg_a600 ? 640U : 608U,
             640, 704, 768, 896,
             cfg_color ? 1088U : 1024U,
@@ -263,7 +267,8 @@ static void ensure_init(void) {
         }
         for (uint32_t i = 0; i < nraw; i++) {
             uint32_t s = raw_slots[i];
-            int keep_exact = (cfg_tight_big && (s == 2128U || s == 4640U)) || (!cfg_a600 && s == 608U);
+            int keep_exact = ((cfg_pack_21 & 1) && (s == 464U || s == 624U)) ||
+                             (cfg_tight_big && (s == 2128U || s == 4640U)) || (!cfg_a600 && s == 608U);
             if (!keep_exact) {
                 if (cfg_align64 >= 2 && s >= 192U && (s & 63U) != 0) {
                     s = (s + 63U) & ~63U;
@@ -552,6 +557,9 @@ static void on_exit_stats(int is_process_exit) {
             fa_eol_sort_format_stats(buf, sizeof(buf));
             if (buf[0]) fa_emit_stats_raw(hLog, detail_stderr, buf, strlen(buf));
         }
+        n = snprintf(buf, sizeof(buf), "[FA PACK_21] mode=%d refused_promotions=%u\n",
+                     cfg_pack_21, refused_promotions);
+        fa_emit_stats_sn(hLog, detail_stderr, buf, sizeof(buf), n);
         if (cfg_craft_flow) {
             n = snprintf(buf, sizeof(buf), "[FA CRAFT_FLOW] mode=%d on=%d hits=%u misses=%u checks=%u mism=%u\n",
                          cfg_craft_flow, craft_flow_active, cflow_stats.hits, cflow_stats.misses,
@@ -680,7 +688,17 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
                 }
                 if (aid == 0xFFFFU && next_arena < MAX_ARENAS) {
                     aid = next_arena;
-                    init_arena(aid, (uint8_t)bclass, class_slots[bclass], caller, 0);
+                    uint32_t stride = class_slots[bclass];
+                    if (stride == 256 && (cfg_pack_21 & 2) && rf && fa_2128) {
+                        // Asteroid loader, AsteroidPrototype::createInternal and
+                        // PortableRoboportProvider::loadLogisticCell allocate 256 bytes.
+                        uint32_t fn = rf->BeginAddress;
+                        int steam = fa_2128 == FA_2128_STEAM;
+                        if (fn == (steam ? 0x17880e0U : 0x178a7a0U) ||
+                            fn == (steam ? 0x3899b0U : 0x38e590U) ||
+                            fn == (steam ? 0xc4d890U : 0xc54ff0U)) stride = 320;
+                    }
+                    init_arena(aid, (uint8_t)bclass, stride, caller, 0);
                     if (fkey) func_arena_insert(fkey, aid);
                     fa_atomic_store_u16(&next_arena, (uint16_t)(aid + 1U));
                 }
@@ -693,6 +711,7 @@ FA_INLINE uint16_t lookup_or_promote_arena(int bclass, uintptr_t caller) {
                 }
             }
             if (next_arena >= MAX_ARENAS) {
+                refused_promotions++;
                 fa_atomic_store_u16(&pc_table[idx].arena_id, nursery_arena[bclass]);
                 tls_pc_cache[tidx].key = key;
                 tls_pc_cache[tidx].arena_id = nursery_arena[bclass];
