@@ -41,6 +41,8 @@ The unmodified game against `version.dll` with its defaults (`FA_ALL_OPT=1`), bu
 
 The Linux columns are the Exp 44 results below. They are not like for like: other CPUs, another default allocator to compare with, `FA_HUGE_TEXT`, and an older preset without the crafting, hub and inventory features of this one.
 
+Without large pages (`FA_POOL_GB=-1`, what users without that right get), the gain is +45.03% on `Megabase_600_Nauvis_done`, +25.49% on `clux-5M-prom-106` and +40.07% on `dmb_abucnasty_2026_08_28`: **+36.61%** on average, compared with +47.25% on the same three saves with large pages.
+
 ### Linux
 
 The following measurements are from Linux (`2×1500` ticks across 5 saves, Exp 44, after the `src/fa_en.c` `fp-contract=off` fix). Windows has no `FA_HUGE_TEXT` setting, which is included in Linux `FA_ALL_OPT=1`.
