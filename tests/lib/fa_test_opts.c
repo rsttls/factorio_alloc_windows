@@ -1095,12 +1095,12 @@ static int test_orbit_slots(void) {
     OPT_CHECK(test_orbit_calls == 1);
     data[0]++;
     OPT_CHECK(orbit_count(point, items) == 8);
-    orbit_enter();
-    OPT_CHECK(orbit_count(point, items) == 8);
+    orbit_enter(); // a script error in an event left the last update without the end
+    OPT_CHECK(orbit_count(point, items) == 8 && orbit_count(point, items) == 8 && test_orbit_calls == 3);
     orbit_leave();
-    orbit_leave();
+    OPT_CHECK(orbit_count(point, items) == 8 && orbit_count(point, items) == 8 && test_orbit_calls == 5);
     orbit_enter();
-    OPT_CHECK(orbit_count(point, items) == 8 && test_orbit_calls == 4);
+    OPT_CHECK(orbit_count(point, items) == 8 && test_orbit_calls == 6);
     orbit_leave();
     cfg_orbit_slots = mode;
     orbit_native = saved;
