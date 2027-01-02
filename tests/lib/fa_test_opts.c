@@ -464,6 +464,12 @@ static int test_cb_skip(void) {
         0x203c6c0U, 0x220af28U, 0x224c2a8U, 0x204e608U,
         0x21e2360U, 0x22544c0U, 0x213c3f8U, 0x225e158U
     };
+    // Only the updates call GenericOnOffControlBehavior::setOnOffState. A mark in it
+    // rebuilt the table in every tick of a large base
+    for (size_t i = 0; i < sizeof(cb_edit_sites) / sizeof(cb_edit_sites[0]); i++) {
+        OPT_CHECK(cb_edit_sites[i].standalone < 0x028bd20 || cb_edit_sites[i].standalone >= 0x028be00);
+        OPT_CHECK(cb_edit_sites[i].steam < 0x02867a0 || cb_edit_sites[i].steam >= 0x0286880);
+    }
     exe_base = 0;
     cb_skip_init_classes_2128();
     fa_cb_skip.elec_es_vtable = (uintptr_t)vtable;

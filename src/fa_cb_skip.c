@@ -338,9 +338,9 @@ static const FaMarkSite cb_edit_sites[] = {
     {0x028ac80, 0x0285700,  5, 0}, // FurnaceControlBehavior::applyBlueprintParameters
     {0x028b5b0, 0x0286030,  5, 0}, // GenericOnOffControlBehavior::load
     {0x028b7c0, 0x0286240,  5, 0}, // GenericOnOffControlBehavior::setup
-    // setOnOffState also runs on unchanged outputs. Mark only its store,
-    // after the native equality branch (mov [rcx + 0x201], dl).
-    {0x028bd3b, 0x02867bb,  6, 0}, // GenericOnOffControlBehavior::setOnOffState
+    // Not setOnOffState: only the updates of the behaviors call it, which run through
+    // our dispatch. Some device switches in nearly every tick of a large base, and a
+    // mark there rebuilt the whole table each time.
     {0x028be00, 0x0286880,  6, 0}, // GenericOnOffControlBehavior::onDestroy
     {0x028be80, 0x0286900,  6, 0}, // GenericOnOffControlBehavior::setCircuitCondition
     {0x028c020, 0x0286aa0, 11, 3}, // GenericOnOffControlBehavior::setCircuitModeOfOperation
