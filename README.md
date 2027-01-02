@@ -26,7 +26,24 @@ This repository contains the Windows x64 port of [factorio_alloc for Linux](http
 
 ## Performance
 
-The following measurements are from **Linux only** (`2×1500` ticks across 5 saves, Exp 44, after the `src/fa_en.c` `fp-contract=off` fix). Windows performance has not been measured, and Windows has no `FA_HUGE_TEXT` setting (which is included in Linux `FA_ALL_OPT=1`). Gains on Windows may differ, though they should be similar.
+### Windows on AMD Ryzen 7 5800H laptop (`3×1500` ticks)
+
+The unmodified game against `version.dll` with its defaults (`FA_ALL_OPT=1`), built with MSVC from `34deb5c`, on Windows 11 with 40 GB of DDR4-3200. The runs alternated between both, one game at a time on an otherwise idle machine after a warm-up run. `8M-ammo` has 5 runs each because its times varied by 1.6%, the other saves varied by at most 0.6%. All simulation checksums match unmodified Factorio. The allocator had 2 MiB large pages, which need the right to [lock pages in memory](docs/HUGE_PAGES.md), and no 1 GiB pages.
+
+| Save | Unmodified | `FA_ALL_OPT=1` | Windows gain | Linux Intel gain | Linux AMD gain |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Megabase_600_Nauvis_done` | 72.88 | 116.13 | +59.34% | +53.75% | +55.35% |
+| `clux-5M-prom-106` | 45.06 | 60.48 | +34.22% | +41.29% | +40.01% |
+| `dmb_abucnasty_2026_08_28` | 67.45 | 100.70 | +49.29% | +45.27% | +54.10% |
+| `mrx8024-8M-ammo` | 71.91 | 127.95 | +77.92% | +72.55% | +89.25% |
+| `mrx8024-8M-prom` | 29.22 | 41.25 | +41.17% | +49.70% | +45.64% |
+| **Geomean** | — | — | **+51.64%** | **+52.14%** | **+56.00%** |
+
+The Linux columns are the Exp 44 results below. They are not like for like: other CPUs, another default allocator to compare with, `FA_HUGE_TEXT`, and an older preset without the crafting, hub and inventory features of this one.
+
+### Linux
+
+The following measurements are from Linux (`2×1500` ticks across 5 saves, Exp 44, after the `src/fa_en.c` `fp-contract=off` fix). Windows has no `FA_HUGE_TEXT` setting, which is included in Linux `FA_ALL_OPT=1`.
 
 On Linux, `FA_ALL_OPT=1` improves UPS over stock `glibc` by **+52.14% on Intel** and **+56.00% on AMD** (**+28.91%** and **+31.40%** over `mimalloc` with 1 GiB huge pages); adding `FA_RELAXED=1` reaches **+56.05% on Intel** and **+57.77% on AMD** (**+32.23%** and **+32.90%** over `mimalloc`).
 
